@@ -1,0 +1,746 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { importConversationsFromFile } from '../../src/adapters';
+import type { Conversation } from '../../src/core/models/conversation';
+import type { ExportJob } from '../../src/core/models/job';
+import {
+  DEFAULT_EXPORT_SETTINGS,
+  type ExportFormat,
+  type ExportSettings,
+  type ImageQuality,
+  type PdfOrientation,
+  type PdfPageSize,
+  type PdfTemplate,
+} from '../../src/core/models/settings';
+import type {
+  ExtensionMessage,
+  ExtractResponse,
+  JobControlResponse,
+} from '../../src/services/messages';
+import { listConversations, saveConversation } from '../../src/storage/conversations';
+import { getJob, listJobs, loadSettings, saveSettings } from '../../src/storage/jobs';
+
+const TERMINAL_STAGES = new Set(['completed', 'failed', 'cancelled']);
+
+function formatElapsed(createdAt: string, completedAt?: string): string {
+  const start = new Date(createdAt).getTime();
+  const end = completedAt ? new Date(completedAt).getTime() : Date.now();
+  const secs = Math.max(0, Math.round((end - start) / 1000));
+  if (secs < 60) return `${secs}s`;
+  const mins = Math.floor(secs / 60);
+  return `${mins}m ${secs % 60}s`;
+}
+
+function computeProgressPercent(job: ExportJob): number {
+  if (job.stage === 'completed' || job.stage === 'ready') return 100;
+  if (job.stage === 'queued') return 4;
+  if (job.stage === 'assets') return 12;
+  if (job.stage === 'rendering_pdf') {
+    if (job.totalChunks > 0) {
+      return 15 + Math.round((job.completedChunks.length / job.totalChunks) * 60);
+    }
+    if (job.messagesDiscovered > 0) {
+      return 15 + Math.round((job.messagesProcessed / job.messagesDiscovered) * 60);
+    }
+    return 25;
+  }
+  if (job.stage === 'rendering_markdown') return 78;
+  if (job.stage === 'rendering_html') return 83;
+  if (job.stage === 'rendering_json') return 87;
+  if (job.stage === 'verifying') return 91;
+  if (job.stage === 'packaging_zip') return 95;
+  if (job.stage === 'downloading') return 98;
+  return 0;
+}
+
+export function App() {
+  const [conversations, setConversations] = useState<Conversation[]>([]);
+  const [selectedConvId, setSelectedConvId] = useState<string>('');
+  const [settings, setSettings] = useState<ExportSettings>(DEFAULT_EXPORT_SETTINGS);
+  const [autoScroll, setAutoScroll] = useState<boolean>(true);
+  const [activeJob, setActiveJob] = useState<ExportJob | null>(null);
+  const [recentJobs, setRecentJobs] = useState<ExportJob[]>([]);
+  const [statusError, setStatusError] = useState<string | null>(null);
+  const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [confirmEmptyExport, setConfirmEmptyExport] = useState<boolean>(false);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+
+  const selectedConversation = useMemo(
+    () => conversations.find((c) => c.id === selectedConvId) ?? conversations[0] ?? null,
+    [conversations, selectedConvId],
+  );
+
+  async function refreshState() {
+    const [convs, jobs, savedSettings] = await Promise.all([
+      listConversations(),
+      listJobs(15),
+      loadSettings(),
+    ]);
+    convs.sort((a, b) => (b.updatedAt ?? '').localeCompare(a.updatedAt ?? ''));
+    setConversations(convs);
+    if (!selectedConvId && convs[0]) {
+      setSelectedConvId(convs[0].id);
+    }
+    setRecentJobs(jobs);
+    if (jobs[0]) {
+      setActiveJob(jobs[0]);
+    }
+    setSettings(savedSettings);
+  }
+
+  useEffect(() => {
+    void refreshState();
+    chrome.runtime.sendMessage({ type: 'BG_RECOVER_JOBS' } satisfies ExtensionMessage).catch(() => undefined);
+  }, []);
+
+  useEffect(() => {
+    if (!activeJob || TERMINAL_STAGES.has(activeJob.stage)) return;
+    const timer = setInterval(async () => {
+      const latest = await getJob(activeJob.id);
+      if (latest) {
+        setActiveJob(latest);
+        if (TERMINAL_STAGES.has(latest.stage) || latest.stage === 'ready') {
+          const allJobs = await listJobs(15);
+          setRecentJobs(allJobs);
+        }
+      }
+    }, 500);
+    return () => clearInterval(timer);
+  }, [activeJob]);
+
+  function updateSettingsState(updater: (prev: ExportSettings) => ExportSettings) {
+    setSettings((prev) => {
+      const next = updater(prev);
+      void saveSettings(next);
+      return next;
+    });
+  }
+
+  function toggleFormat(fmt: ExportFormat) {
+    updateSettingsState((prev) => {
+      const exists = prev.formats.includes(fmt);
+      const nextFormats = exists
+        ? prev.formats.filter((f) => f !== fmt)
+        : [...prev.formats, fmt];
+      return {
+        ...prev,
+        formats: nextFormats.length > 0 ? nextFormats : [fmt],
+      };
+    });
+  }
+
+  async function handleCaptureActiveTab() {
+    setStatusError(null);
+    setBusyAction('capture');
+    try {
+      const res = (await chrome.runtime.sendMessage({
+        type: 'BG_EXTRACT_ACTIVE_TAB',
+        autoScrollToLoad: autoScroll,
+      } satisfies ExtensionMessage)) as ExtractResponse;
+      if (!res?.ok || !res.conversation) {
+        throw new Error(res?.error ?? 'Failed extracting active tab.');
+      }
+      await refreshState();
+      setSelectedConvId(res.conversation.id);
+      setConfirmEmptyExport(false);
+      if (res.conversation.messages.length === 0) {
+        setStatusError(
+          'Captured 0 messages from the active tab. Make sure a conversation thread is open and loaded (try scrolling or refreshing the tab), or use Import Archive.',
+        );
+      }
+    } catch (err) {
+      setStatusError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyAction(null);
+    }
+  }
+
+  async function handleImportFiles(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setStatusError(null);
+    setBusyAction('import');
+    try {
+      const imported = await importConversationsFromFile(file);
+      for (const conv of imported) {
+        await saveConversation(conv);
+      }
+      await refreshState();
+      if (imported[0]) {
+        setSelectedConvId(imported[0].id);
+      }
+    } catch (err) {
+      setStatusError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyAction(null);
+      if (fileInputRef.current) fileInputRef.current.value = '';
+    }
+  }
+
+  async function handleStartExport() {
+    if (!selectedConversation) return;
+    if (selectedConversation.messages.length === 0 && !confirmEmptyExport) {
+      setStatusError(
+        'Export blocked: this conversation has 0 messages. Confirm empty export below or import/capture a conversation with messages.',
+      );
+      return;
+    }
+    setStatusError(null);
+    setBusyAction('export');
+    try {
+      const effectiveSettings: ExportSettings =
+        selectedConversation.messages.length === 0 && confirmEmptyExport
+          ? {
+              ...settings,
+              advanced: { ...settings.advanced, allowEmptyExport: true },
+            }
+          : settings;
+      const res = (await chrome.runtime.sendMessage({
+        type: 'BG_START_EXPORT',
+        conversationId: selectedConversation.id,
+        settings: effectiveSettings,
+      } satisfies ExtensionMessage)) as JobControlResponse;
+      if (!res?.ok || !res.jobId) {
+        throw new Error(res?.error ?? 'Could not start export job.');
+      }
+      const created = await getJob(res.jobId);
+      if (created) setActiveJob(created);
+      setRecentJobs(await listJobs(15));
+    } catch (err) {
+      setStatusError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyAction(null);
+    }
+  }
+
+  async function handleCancelJob(jobId: string) {
+    await chrome.runtime.sendMessage({
+      type: 'BG_CANCEL_EXPORT',
+      jobId,
+    } satisfies ExtensionMessage);
+    const updated = await getJob(jobId);
+    if (updated) setActiveJob(updated);
+  }
+
+  async function handleResumeOrRetryJob(jobId: string) {
+    setStatusError(null);
+    const res = (await chrome.runtime.sendMessage({
+      type: 'BG_RESUME_EXPORT',
+      jobId,
+    } satisfies ExtensionMessage)) as JobControlResponse;
+    if (!res?.ok) {
+      setStatusError(res?.error ?? 'Failed resuming job.');
+      return;
+    }
+    const updated = await getJob(jobId);
+    if (updated) setActiveJob(updated);
+  }
+
+  async function handleDownloadJob(jobId: string) {
+    setStatusError(null);
+    const res = (await chrome.runtime.sendMessage({
+      type: 'BG_DOWNLOAD_JOB',
+      jobId,
+    } satisfies ExtensionMessage)) as JobControlResponse;
+    if (!res?.ok) {
+      setStatusError(res?.error ?? 'Failed starting download.');
+    }
+    const updated = await getJob(jobId);
+    if (updated) setActiveJob(updated);
+  }
+
+  const isRunning = activeJob !== null && !TERMINAL_STAGES.has(activeJob.stage) && activeJob.stage !== 'ready';
+
+  return (
+    <div className="tv-app">
+      <header className="tv-header">
+        <div className="tv-brand">
+          <h1>ThreadVault</h1>
+          <span className="tv-version">v1.0.0 · Local-First</span>
+        </div>
+      </header>
+
+      {statusError && <div className="tv-error-box">{statusError}</div>}
+
+      <section className="tv-card">
+        <div className="tv-card-title">
+          <span>1. Conversation Source</span>
+          {selectedConversation?.extraction && (
+            <span className={`tv-badge tv-badge-${selectedConversation.extraction.completeness}`}>
+              {selectedConversation.extraction.completeness.toUpperCase()}
+            </span>
+          )}
+        </div>
+
+        <div className="tv-row">
+          <button
+            type="button"
+            className="tv-btn tv-btn-primary"
+            style={{ flex: 1 }}
+            disabled={busyAction !== null}
+            onClick={handleCaptureActiveTab}
+          >
+            {busyAction === 'capture' ? 'Capturing...' : 'Capture ChatGPT Tab'}
+          </button>
+          <button
+            type="button"
+            className="tv-btn"
+            style={{ flex: 1 }}
+            disabled={busyAction !== null}
+            onClick={() => fileInputRef.current?.click()}
+          >
+            {busyAction === 'import' ? 'Importing...' : 'Import Archive'}
+          </button>
+          <input
+            ref={fileInputRef}
+            type="file"
+            className="tv-file-input"
+            accept=".json,.zip,.html,.htm,.md,.markdown"
+            onChange={handleImportFiles}
+          />
+        </div>
+
+        <label className="tv-check" style={{ fontSize: '11.5px', color: '#475569' }}>
+          <input
+            type="checkbox"
+            checked={autoScroll}
+            onChange={(e) => setAutoScroll(e.target.checked)}
+          />
+          Auto-scroll upward to load older visible messages on ChatGPT tab
+        </label>
+
+        {conversations.length > 0 && (
+          <label className="tv-field">
+            <span>Loaded Conversation ({conversations.length})</span>
+            <select
+              value={selectedConversation?.id ?? ''}
+              onChange={(e) => setSelectedConvId(e.target.value)}
+            >
+              {conversations.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.title} ({c.messages.length} msgs · {c.platform})
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
+
+        {selectedConversation ? (
+          <div className="tv-meta-line">
+            <strong>{selectedConversation.title}</strong> · {selectedConversation.messages.length} messages
+            {selectedConversation.branches.length > 1
+              ? ` · ${selectedConversation.branches.length} branches`
+              : ''}
+            {selectedConversation.assets.length > 0
+              ? ` · ${selectedConversation.assets.length} assets`
+              : ''}
+          </div>
+        ) : (
+          <div className="tv-meta-line">
+            Open a ChatGPT tab and click Capture, or import an official ChatGPT export (.json / .zip), HTML, or Markdown file.
+          </div>
+        )}
+
+        {selectedConversation?.extraction?.warnings &&
+          selectedConversation.extraction.warnings.length > 0 && (
+            <div className="tv-warning-box">
+              {selectedConversation.extraction.warnings.map((w, idx) => (
+                <div key={idx}>• {w}</div>
+              ))}
+            </div>
+          )}
+      </section>
+
+      <section className="tv-card">
+        <div className="tv-card-title">2. Export Formats</div>
+        <div className="tv-formats">
+          {(
+            [
+              ['pdf', 'PDF'],
+              ['markdown', 'Markdown'],
+              ['html', 'HTML'],
+              ['json', 'JSON'],
+              ['zip', 'ZIP Package'],
+            ] as const
+          ).map(([fmt, label]) => (
+            <label key={fmt} className="tv-check">
+              <input
+                type="checkbox"
+                checked={settings.formats.includes(fmt)}
+                onChange={() => toggleFormat(fmt)}
+              />
+              {label}
+            </label>
+          ))}
+        </div>
+      </section>
+
+      <section className="tv-card">
+        <div className="tv-card-title">3. PDF & Layout Settings</div>
+        <div className="tv-grid-2">
+          <label className="tv-field">
+            <span>Template</span>
+            <select
+              value={settings.pdf.template}
+              onChange={(e) =>
+                updateSettingsState((p) => ({
+                  ...p,
+                  pdf: { ...p.pdf, template: e.target.value as PdfTemplate },
+                }))
+              }
+            >
+              <option value="classic">Classic</option>
+              <option value="academic">Academic</option>
+              <option value="compact">Compact</option>
+              <option value="developer">Developer</option>
+            </select>
+          </label>
+          <label className="tv-field">
+            <span>Page Size & Orientation</span>
+            <div className="tv-row">
+              <select
+                style={{ flex: 1 }}
+                value={settings.pdf.pageSize}
+                onChange={(e) =>
+                  updateSettingsState((p) => ({
+                    ...p,
+                    pdf: { ...p.pdf, pageSize: e.target.value as PdfPageSize },
+                  }))
+                }
+              >
+                <option value="a4">A4</option>
+                <option value="letter">Letter</option>
+              </select>
+              <select
+                style={{ flex: 1 }}
+                value={settings.pdf.orientation}
+                onChange={(e) =>
+                  updateSettingsState((p) => ({
+                    ...p,
+                    pdf: { ...p.pdf, orientation: e.target.value as PdfOrientation },
+                  }))
+                }
+              >
+                <option value="portrait">Portrait</option>
+                <option value="landscape">Landscape</option>
+              </select>
+            </div>
+          </label>
+          <label className="tv-field">
+            <span>Font Size (pt)</span>
+            <input
+              type="number"
+              min={7}
+              max={16}
+              step={0.5}
+              value={settings.pdf.fontSizePt}
+              onChange={(e) =>
+                updateSettingsState((p) => ({
+                  ...p,
+                  pdf: { ...p.pdf, fontSizePt: Number(e.target.value) || 10.5 },
+                }))
+              }
+            />
+          </label>
+          <label className="tv-field">
+            <span>Image Quality</span>
+            <select
+              value={settings.pdf.imageQuality}
+              onChange={(e) =>
+                updateSettingsState((p) => ({
+                  ...p,
+                  pdf: { ...p.pdf, imageQuality: e.target.value as ImageQuality },
+                }))
+              }
+            >
+              <option value="original">Original</option>
+              <option value="high">High</option>
+              <option value="medium">Medium</option>
+            </select>
+          </label>
+        </div>
+
+        <div className="tv-grid-2">
+          <label className="tv-check">
+            <input
+              type="checkbox"
+              checked={settings.pdf.generateToc}
+              onChange={(e) =>
+                updateSettingsState((p) => ({
+                  ...p,
+                  pdf: { ...p.pdf, generateToc: e.target.checked },
+                }))
+              }
+            />
+            Table of Contents
+          </label>
+          <label className="tv-check">
+            <input
+              type="checkbox"
+              checked={settings.pdf.includeTimestamps}
+              onChange={(e) =>
+                updateSettingsState((p) => ({
+                  ...p,
+                  pdf: { ...p.pdf, includeTimestamps: e.target.checked },
+                }))
+              }
+            />
+            Include Timestamps
+          </label>
+          <label className="tv-check">
+            <input
+              type="checkbox"
+              checked={settings.pdf.includeCitations}
+              onChange={(e) =>
+                updateSettingsState((p) => ({
+                  ...p,
+                  pdf: { ...p.pdf, includeCitations: e.target.checked },
+                }))
+              }
+            />
+            Include Citations
+          </label>
+          <label className="tv-check">
+            <input
+              type="checkbox"
+              checked={settings.pdf.includeImages}
+              onChange={(e) =>
+                updateSettingsState((p) => ({
+                  ...p,
+                  pdf: { ...p.pdf, includeImages: e.target.checked },
+                }))
+              }
+            />
+            Include Images
+          </label>
+        </div>
+
+        <details>
+          <summary>Advanced Settings</summary>
+          <div className="tv-grid-2" style={{ marginTop: 8 }}>
+            <label className="tv-field">
+              <span>Branch Scope</span>
+              <select
+                value={settings.advanced.branchScope}
+                onChange={(e) =>
+                  updateSettingsState((p) => ({
+                    ...p,
+                    advanced: {
+                      ...p.advanced,
+                      branchScope: e.target.value as 'active' | 'all',
+                    },
+                  }))
+                }
+              >
+                <option value="active">Active branch only</option>
+                <option value="all">All available branches</option>
+              </select>
+            </label>
+            <label className="tv-field">
+              <span>Margin (mm)</span>
+              <input
+                type="number"
+                min={8}
+                max={35}
+                value={settings.pdf.marginMm}
+                onChange={(e) =>
+                  updateSettingsState((p) => ({
+                    ...p,
+                    pdf: { ...p.pdf, marginMm: Number(e.target.value) || 18 },
+                  }))
+                }
+              />
+            </label>
+            <label className="tv-check">
+              <input
+                type="checkbox"
+                checked={settings.advanced.includeAttachments}
+                onChange={(e) =>
+                  updateSettingsState((p) => ({
+                    ...p,
+                    advanced: { ...p.advanced, includeAttachments: e.target.checked },
+                  }))
+                }
+              />
+              Include Attachments
+            </label>
+            <label className="tv-check">
+              <input
+                type="checkbox"
+                checked={settings.advanced.includeSourceMetadata}
+                onChange={(e) =>
+                  updateSettingsState((p) => ({
+                    ...p,
+                    advanced: { ...p.advanced, includeSourceMetadata: e.target.checked },
+                  }))
+                }
+              />
+              Source Metadata
+            </label>
+            <label className="tv-check">
+              <input
+                type="checkbox"
+                checked={settings.pdf.includeMessageNumbers}
+                onChange={(e) =>
+                  updateSettingsState((p) => ({
+                    ...p,
+                    pdf: { ...p.pdf, includeMessageNumbers: e.target.checked },
+                  }))
+                }
+              />
+              Message Numbering
+            </label>
+            <label className="tv-check">
+              <input
+                type="checkbox"
+                checked={settings.pdf.compactLayout}
+                onChange={(e) =>
+                  updateSettingsState((p) => ({
+                    ...p,
+                    pdf: { ...p.pdf, compactLayout: e.target.checked },
+                  }))
+                }
+              />
+              Compact Layout
+            </label>
+          </div>
+        </details>
+      </section>
+
+      <div className="tv-row">
+        <button
+          type="button"
+          className="tv-btn tv-btn-primary"
+          style={{ flex: 1 }}
+          disabled={
+            !selectedConversation ||
+            isRunning ||
+            busyAction === 'export' ||
+            (selectedConversation.messages.length === 0 && !confirmEmptyExport)
+          }
+          onClick={handleStartExport}
+        >
+          {isRunning ? `Exporting (${activeJob?.stage})...` : 'Export Conversation'}
+        </button>
+        {isRunning && activeJob && (
+          <button
+            type="button"
+            className="tv-btn tv-btn-danger"
+            onClick={() => handleCancelJob(activeJob.id)}
+          >
+            Cancel
+          </button>
+        )}
+      </div>
+
+      {selectedConversation && selectedConversation.messages.length === 0 && (
+        <div className="tv-warning-box">
+          <div>
+            <strong>0 messages detected:</strong> Exporting is disabled to avoid generating an empty 2-page PDF.
+          </div>
+          <label className="tv-check" style={{ marginTop: 4 }}>
+            <input
+              type="checkbox"
+              checked={confirmEmptyExport}
+              onChange={(e) => setConfirmEmptyExport(e.target.checked)}
+            />
+            Confirm exporting empty conversation (0 messages) anyway
+          </label>
+        </div>
+      )}
+
+      {activeJob && (
+        <section className="tv-card">
+          <div className="tv-card-title">
+            <span>Export Progress</span>
+            <span>{activeJob.stage.toUpperCase()}</span>
+          </div>
+          <div className="tv-progress-bar">
+            <div
+              className="tv-progress-fill"
+              style={{ width: `${computeProgressPercent(activeJob)}%` }}
+            />
+          </div>
+          <div className="tv-meta-line">
+            Messages: {activeJob.messagesProcessed} / {activeJob.messagesDiscovered} · Assets:{' '}
+            {activeJob.assetsProcessed} / {activeJob.assetsTotal} · Chunks:{' '}
+            {activeJob.completedChunks.length} / {Math.max(1, activeJob.totalChunks)} · Elapsed:{' '}
+            {formatElapsed(activeJob.createdAt, activeJob.completedAt)}
+          </div>
+          {activeJob.verification && (
+            <div className="tv-meta-line">
+              Verified: {activeJob.verification.passed ? 'PASS' : 'FAIL'}
+              {activeJob.verification.pdfPageCount
+                ? ` · ${activeJob.verification.pdfPageCount} PDF pages`
+                : ''}
+            </div>
+          )}
+          {activeJob.errorDetails && <div className="tv-error-box">{activeJob.errorDetails}</div>}
+          {activeJob.warnings.length > 0 && (
+            <div className="tv-warning-box">
+              {activeJob.warnings.slice(0, 3).map((w, i) => (
+                <div key={i}>• {w}</div>
+              ))}
+            </div>
+          )}
+          <div className="tv-row">
+            {(activeJob.stage === 'failed' || activeJob.stage === 'cancelled') && (
+              <button
+                type="button"
+                className="tv-btn"
+                onClick={() => handleResumeOrRetryJob(activeJob.id)}
+              >
+                Retry / Resume
+              </button>
+            )}
+            {(activeJob.stage === 'ready' || activeJob.stage === 'completed') && (
+              <button
+                type="button"
+                className="tv-btn"
+                onClick={() => handleDownloadJob(activeJob.id)}
+              >
+                Download Files ({activeJob.generatedFiles.length})
+              </button>
+            )}
+          </div>
+        </section>
+      )}
+
+      {recentJobs.length > 0 && (
+        <section className="tv-card">
+          <div className="tv-card-title">Recent Exports</div>
+          <div className="tv-history-list">
+            {recentJobs.slice(0, 6).map((j) => (
+              <div key={j.id} className="tv-history-item">
+                <div style={{ minWidth: 0, flex: 1 }}>
+                  <div style={{ fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    {j.conversationTitle}
+                  </div>
+                  <div className="tv-meta-line">
+                    {j.requestedFormats.join(', ')} · {j.stage}
+                  </div>
+                </div>
+                {j.stage === 'completed' || j.stage === 'ready' ? (
+                  <button
+                    type="button"
+                    className="tv-btn"
+                    onClick={() => handleDownloadJob(j.id)}
+                  >
+                    Save
+                  </button>
+                ) : j.stage === 'failed' || j.stage === 'cancelled' ? (
+                  <button
+                    type="button"
+                    className="tv-btn"
+                    onClick={() => handleResumeOrRetryJob(j.id)}
+                  >
+                    Resume
+                  </button>
+                ) : null}
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
+    </div>
+  );
+}
