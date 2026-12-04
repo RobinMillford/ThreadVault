@@ -108,6 +108,18 @@ ThreadVault separates acquisition, normalization, persistent orchestration, rend
 
 ---
 
+## Quick Install (Pre-Built Chrome Extension Download)
+
+No Node.js or build setup required if you just want to install ThreadVault in Chrome/Chromium:
+
+1. Download [`releases/threadvault-1.0.0-chrome.zip`](releases/threadvault-1.0.0-chrome.zip) from this repository.
+2. Unzip/extract `threadvault-1.0.0-chrome.zip` into a permanent folder on your computer (the extracted folder contains `manifest.json`).
+3. Open Google Chrome (or Edge / Brave) and go to `chrome://extensions`.
+4. Turn on **Developer mode** (top-right switch), click **Load unpacked**, and select the extracted folder.
+5. Pin **ThreadVault** to your toolbar, open a conversation on `chatgpt.com` (or click the icon to import an official `.zip` / `.json` export), and export with one click.
+
+---
+
 ## Installation (From Source)
 
 ThreadVault is built with [WXT](https://wxt.dev/) + Vite + TypeScript.
@@ -190,6 +202,17 @@ Measured in Node `v24.22.2` using `NodeRecyclableTypstEngine` (recycling the WAS
 - **Large PDF Browser Memory Bounds:** While worker recycling and IndexedDB chunk checkpoints keep JS heap bounded (`572 MB` at `10,269` pages in Node), final `pdf-lib` page-tree assembly and `pdfjs-dist` verification reached `2,647 MB` RSS at `5,244` pages and `3,227 MB` RSS at `10,269` pages. Browser tabs/offscreen documents on memory-constrained systems may hit OS or Chromium memory limits on multi-thousand-page PDF exports; Markdown, HTML, JSON, or disabling images provide safe lightweight fallbacks.
 - **Bengali Variable Font Shaping:** `public/fonts/NotoSansBengali.ttf` is currently a variable TTF font; static per-weight Bengali font files are recommended in future updates for optimal conjunct glyph shaping in Typst.
 - **Cross-Chunk Inline Message Links:** TOC-to-message jump links and external URLs remain clickable across chunked PDF exports, whereas inline links jumping between arbitrary messages across different chunks are not rewritten as internal PDF destinations.
+
+---
+
+## Future Work & Roadmap
+
+ThreadVault's modular adapter and exporter architecture is designed to grow across browsers and AI platforms:
+
+- **Cross-Browser Support:** Add first-class WebExtension builds for **Mozilla Firefox** (adapting background/worker PDF orchestration without Chrome-only `offscreen` APIs), alongside verified packaging for Edge, Brave, and Safari.
+- **Additional AI Chatbots & Platforms:** Build live DOM & export-archive adapters for **Claude (`claude.ai`)**, **Google Gemini (`gemini.google.com`)**, **Perplexity (`perplexity.ai`)**, **Grok**, and **DeepSeek**, reusing the same Universal Conversation Model, Typst PDF engine, and multi-format exporters.
+- **Static Bengali Font Packaging:** Replace the variable `NotoSansBengali.ttf` file with static per-weight Bengali font files for improved Typst conjunct shaping.
+- **Streaming PDF XRef Assembly:** Move chunk assembly toward incremental/OPFS-backed PDF merging to reduce peak RSS memory on 5,000–10,000+ page browser exports.
 
 ---
 
