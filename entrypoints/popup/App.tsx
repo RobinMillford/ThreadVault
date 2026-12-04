@@ -263,6 +263,13 @@ export function App() {
     <div className="tv-app">
       <header className="tv-header">
         <div className="tv-brand">
+          <img
+            src="/icons/logo.png"
+            alt="ThreadVault logo"
+            width={24}
+            height={24}
+            style={{ borderRadius: 5, flexShrink: 0 }}
+          />
           <h1>ThreadVault</h1>
           <span className="tv-version">v1.0.0 · Local-First</span>
         </div>
