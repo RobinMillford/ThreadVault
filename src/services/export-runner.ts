@@ -70,6 +70,7 @@ export async function runExportJob(
   };
 
   const warnings: string[] = [...job.warnings];
+  const imageAssetsCount = conversation.assets.filter((a) => a.kind === 'image').length;
   const requested = new Set<ExportFormat>(job.requestedFormats);
   const needsZip = requested.has('zip');
   // When ZIP is requested alongside specific formats (or alone), build selected formats (defaulting to all 4 if only 'zip' was checked)
@@ -82,6 +83,19 @@ export async function runExportJob(
   const needMarkdown = requested.has('markdown') || formatsInsideZip.includes('markdown');
   const needHtml = requested.has('html') || formatsInsideZip.includes('html');
   const needJson = requested.has('json') || formatsInsideZip.includes('json');
+
+  if (selectedMessages.length >= 100 || imageAssetsCount >= 25) {
+    if (conversation.extraction?.route === 'chatgpt_dom') {
+      warnings.push(
+        `Large live-DOM capture (${selectedMessages.length} messages, ${imageAssetsCount} images): for guaranteed completeness on long threads, prefer Official ChatGPT Archive Import (.zip / conversations.json).`,
+      );
+    }
+    if (needPdf) {
+      warnings.push(
+        `Large PDF export (${selectedMessages.length} messages, ${imageAssetsCount} images): if browser memory limits occur, disable Include Images, lower Image Quality, or export Markdown/HTML/JSON.`,
+      );
+    }
+  }
 
   const baseName = slugifyTitle(conversation.title);
   const generatedEntries: Array<{
@@ -96,6 +110,7 @@ export async function runExportJob(
   let pdfBytes: Uint8Array | undefined;
   let markdownText: string | undefined;
   let htmlText: string | undefined;
+  let htmlZipBlob: Blob | undefined;
   let jsonText: string | undefined;
 
   const failedChunksSet = new Set<number>(job.failedChunks);
@@ -179,7 +194,7 @@ export async function runExportJob(
 
     if (needMarkdown) {
       await updateJob(jobId, { stage: 'rendering_markdown' });
-      const mdRes = exportToMarkdown(conversation, job.settings);
+      const mdRes = exportToMarkdown(conversation, job.settings, assetBinaries);
       markdownText = mdRes.markdown;
       exportedCounts.markdown = mdRes.exportedMessageCount;
       const bytes = new TextEncoder().encode(markdownText);
@@ -194,9 +209,10 @@ export async function runExportJob(
 
     if (needHtml) {
       await updateJob(jobId, { stage: 'rendering_html' });
-      const htmlSettings = needsZip && !requested.has('html')
-        ? { ...job.settings, html: { ...job.settings.html, standalone: false } }
-        : job.settings;
+      const htmlSettings =
+        needsZip && !requested.has('html')
+          ? { ...job.settings, html: { ...job.settings.html, standalone: false } }
+          : job.settings;
       const htmlRes = exportToHtml(conversation, htmlSettings, assetBinaries);
       htmlText = htmlRes.html;
       exportedCounts.html = htmlRes.exportedMessageCount;
@@ -208,6 +224,17 @@ export async function runExportJob(
         blob: new Blob([bytes], { type: 'text/html;charset=utf-8' }),
         bytesForHash: bytes,
       });
+
+      if (needsZip && requested.has('html') && job.settings.html.standalone) {
+        const relHtml = exportToHtml(
+          conversation,
+          { ...job.settings, html: { ...job.settings.html, standalone: false } },
+          assetBinaries,
+        );
+        htmlZipBlob = new Blob([new TextEncoder().encode(relHtml.html)], {
+          type: 'text/html;charset=utf-8',
+        });
+      }
     }
 
     if (needJson) {
@@ -250,6 +277,12 @@ export async function runExportJob(
       }
     }
 
+    // Release large verification buffers early before ZIP packaging
+    pdfBytes = undefined;
+    markdownText = undefined;
+    htmlText = undefined;
+    jsonText = undefined;
+
     if (needsZip) {
       await updateJob(jobId, { stage: 'packaging_zip' });
       const zipBlob = await packageZipArchive({
@@ -263,12 +296,15 @@ export async function runExportJob(
               : e.format === 'html'
                 ? 'conversation.html'
                 : 'conversation.json',
-          blob: e.blob,
+          blob: e.format === 'html' && htmlZipBlob ? htmlZipBlob : e.blob,
         })),
         assets: assetBinaries,
         verification,
         includeAttachments: job.settings.advanced.includeAttachments,
+        includeImages: job.settings.pdf.includeImages,
+        warnings,
       });
+      htmlZipBlob = undefined;
       const zipBytes = new Uint8Array(await zipBlob.arrayBuffer());
       filesToPersist.push({
         format: 'zip',

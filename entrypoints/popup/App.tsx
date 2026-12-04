@@ -249,6 +249,15 @@ export function App() {
   }
 
   const isRunning = activeJob !== null && !TERMINAL_STAGES.has(activeJob.stage) && activeJob.stage !== 'ready';
+  const selectedImageCount = selectedConversation
+    ? selectedConversation.assets.filter((a) => a.kind === 'image').length
+    : 0;
+  const isLargeExport =
+    selectedConversation !== null &&
+    (selectedConversation.messages.length >= 100 || selectedImageCount >= 25);
+  const includesHeavyPdf =
+    settings.formats.includes('pdf') ||
+    (settings.formats.includes('zip') && settings.formats.length === 1);
 
   return (
     <div className="tv-app">
@@ -645,6 +654,75 @@ export function App() {
             />
             Confirm exporting empty conversation (0 messages) anyway
           </label>
+        </div>
+      )}
+
+      {selectedConversation && isLargeExport && (
+        <div className="tv-warning-box" data-testid="large-export-safeguard">
+          <div>
+            <strong>Large conversation safeguard:</strong>{' '}
+            {selectedConversation.messages.length} messages, {selectedImageCount} images.
+            Long live-DOM scroll scans may miss virtualized turns, and image-heavy multi-thousand-page PDFs can require high memory/time.
+          </div>
+          <div style={{ marginTop: 4 }}>
+            Prefer importing an official ChatGPT <code>.zip</code> / <code>conversations.json</code> archive for full history
+            {includesHeavyPdf
+              ? ', or switch to lightweight formats / lower image settings:'
+              : '.'}
+          </div>
+          <div className="tv-row" style={{ marginTop: 6, flexWrap: 'wrap', gap: 6 }}>
+            <button
+              type="button"
+              className="tv-btn"
+              onClick={() => fileInputRef.current?.click()}
+            >
+              Import Official Archive
+            </button>
+            {includesHeavyPdf && (
+              <button
+                type="button"
+                className="tv-btn"
+                onClick={() =>
+                  updateSettingsState((p) => ({
+                    ...p,
+                    formats: ['markdown', 'html', 'json'],
+                  }))
+                }
+              >
+                Use Lightweight Formats (MD / HTML / JSON)
+              </button>
+            )}
+            {settings.pdf.includeImages && selectedImageCount > 0 && (
+              <button
+                type="button"
+                className="tv-btn"
+                onClick={() =>
+                  updateSettingsState((p) => ({
+                    ...p,
+                    pdf: { ...p.pdf, includeImages: false },
+                  }))
+                }
+              >
+                Disable Include Images
+              </button>
+            )}
+            {settings.pdf.includeImages &&
+              selectedImageCount > 0 &&
+              settings.pdf.imageQuality !== 'medium' && (
+                <button
+                  type="button"
+                  className="tv-btn"
+                  onClick={() =>
+                    updateSettingsState((p) => ({
+                      ...p,
+                      pdf: { ...p.pdf, imageQuality: 'medium' },
+                    }))
+                  }
+                >
+                  Lower Image Quality (Medium)
+                </button>
+              )}
+          </div>
         </div>
       )}
 

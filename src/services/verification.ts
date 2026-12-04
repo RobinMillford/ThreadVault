@@ -111,13 +111,33 @@ export async function verifyExportOutputs(input: VerificationInput): Promise<Ver
     }
   }
 
-  if (input.markdownText !== undefined && expectedCount > 0 && !input.markdownText.trim()) {
-    errors.push('Generated Markdown is empty.');
+  if (input.markdownText !== undefined && expectedCount > 0) {
+    if (!input.markdownText.trim()) {
+      errors.push('Generated Markdown is empty.');
+    } else {
+      const headingMatches = input.markdownText.match(/^##\s+/gm);
+      if (!headingMatches || headingMatches.length < expectedCount) {
+        errors.push(
+          `Markdown message verification failed: expected at least ${expectedCount} message headings, found ${headingMatches?.length ?? 0}.`,
+        );
+      }
+    }
   }
 
   if (input.htmlText !== undefined && expectedCount > 0) {
     if (!input.htmlText.includes('<!DOCTYPE html>') || !input.htmlText.includes('tv-message')) {
       errors.push('Generated HTML is missing required archive structure.');
+    } else {
+      const msgMatches = input.htmlText.match(/class="tv-message\s+/g);
+      if (!msgMatches || msgMatches.length !== expectedCount) {
+        errors.push(
+          `HTML message verification failed: expected ${expectedCount} rendered messages, found ${msgMatches?.length ?? 0}.`,
+        );
+      }
+      const mainSplit = input.htmlText.split('<main class="tv-main">')[1]?.split('</main>')[0] ?? '';
+      if (/<script\b/i.test(mainSplit)) {
+        errors.push('HTML security verification failed: unexpected <script tag inside message body.');
+      }
     }
   }
 

@@ -19,7 +19,6 @@ import langCpp from '@shikijs/langs/cpp';
 import langJava from '@shikijs/langs/java';
 
 import type {
-  Asset,
   ContentBlock,
   Conversation,
   InlineNode,
@@ -27,9 +26,14 @@ import type {
 } from '../../core/models/conversation';
 import type { ExportSettings } from '../../core/models/settings';
 import { selectMessagesForBranchScope } from '../../core/branches/branch-builder';
+import {
+  cleanExtractedProseText,
+  cleanTitleOrHeadingText,
+} from '../../core/normalization/html-parser';
 import { extractConciseMessageTitleSnippet } from '../../core/normalization/markdown-parser';
 import type { StoredAssetRecord } from '../../storage/database';
 import { isSafeHttpOrRelativeUrl } from '../../utils/path';
+import { resolveBundleAssetPaths } from '../zip/asset-paths';
 
 let cachedHighlighter: HighlighterCore | null = null;
 
@@ -112,20 +116,20 @@ function uint8ToBase64(bytes: Uint8Array): string {
 function resolveAssetHref(
   assetId: string | undefined,
   fallbackSrc: string | undefined,
-  assets: Asset[],
+  bundlePaths: Map<string, string>,
   assetBinaries: Map<string, StoredAssetRecord> | undefined,
   standalone: boolean,
 ): string {
   if (assetId) {
     if (standalone && assetBinaries) {
       const bin = assetBinaries.get(assetId);
-      if (bin && bin.bytes.byteLength <= 10 * 1024 * 1024) {
+      if (bin && bin.bytes.byteLength > 0 && bin.bytes.byteLength <= 10 * 1024 * 1024) {
         return `data:${bin.mimeType};base64,${uint8ToBase64(bin.bytes)}`;
       }
     }
-    const meta = assets.find((a) => a.id === assetId);
-    if (meta) {
-      return `${meta.kind === 'image' ? 'images' : 'attachments'}/${meta.filename}`;
+    const rel = bundlePaths.get(assetId);
+    if (rel) {
+      return `./${rel}`;
     }
   }
   if (fallbackSrc && isSafeHttpOrRelativeUrl(fallbackSrc)) {
@@ -149,16 +153,18 @@ function renderMathHtml(latex: string, displayMode: boolean): string {
 
 function renderInlinesHtml(
   inlines: InlineNode[],
-  assets: Asset[],
+  bundlePaths: Map<string, string>,
   assetBinaries: Map<string, StoredAssetRecord> | undefined,
   standalone: boolean,
+  includeImages: boolean,
 ): string {
   return inlines
     .map((node) => {
       switch (node.type) {
         case 'text': {
-          let html = escapeHtml(node.text);
-          if (node.code) return `<code>${html}</code>`;
+          if (node.code) return `<code>${escapeHtml(node.text)}</code>`;
+          let html = escapeHtml(cleanExtractedProseText(node.text));
+          if (!html) return '';
           if (node.bold) html = `<strong>${html}</strong>`;
           if (node.italic) html = `<em>${html}</em>`;
           if (node.strikethrough) html = `<del>${html}</del>`;
@@ -166,18 +172,24 @@ function renderInlinesHtml(
         }
         case 'link': {
           const href = isSafeHttpOrRelativeUrl(node.href) ? escapeHtml(node.href) : '#';
-          const title = node.title ? ` title="${escapeHtml(node.title)}"` : '';
-          return `<a href="${href}" target="_blank" rel="noopener noreferrer"${title}>${escapeHtml(node.text)}</a>`;
+          const title = node.title ? ` title="${escapeHtml(cleanExtractedProseText(node.title))}"` : '';
+          return `<a href="${href}" target="_blank" rel="noopener noreferrer"${title}>${escapeHtml(
+            cleanExtractedProseText(node.text),
+          )}</a>`;
         }
         case 'math':
           return renderMathHtml(node.latex, false);
         case 'image': {
-          const src = resolveAssetHref(node.assetId, node.src, assets, assetBinaries, standalone);
-          if (!src) return `<span>[Image: ${escapeHtml(node.alt ?? 'unavailable')}]</span>`;
-          return `<img src="${escapeHtml(src)}" alt="${escapeHtml(node.alt ?? '')}" loading="lazy" />`;
+          const alt = cleanExtractedProseText(node.alt ?? '');
+          if (!includeImages) return `<span>[Image omitted: ${escapeHtml(alt || 'image')}]</span>`;
+          const src = resolveAssetHref(node.assetId, node.src, bundlePaths, assetBinaries, standalone);
+          if (!src) return `<span>[Image: ${escapeHtml(alt || 'unavailable')}]</span>`;
+          return `<img src="${escapeHtml(src)}" alt="${escapeHtml(alt)}" loading="lazy" />`;
         }
         case 'citation':
-          return `<sup class="tv-citation-ref">[${escapeHtml(node.label)}]</sup>`;
+          return `<sup class="tv-citation-ref">[${escapeHtml(
+            cleanExtractedProseText(node.label).replace(/\s*\+\s*\d+\s*$/, ''),
+          )}]</sup>`;
         case 'break':
           return '<br />';
       }
@@ -202,15 +214,16 @@ function renderCodeHtml(code: string, language?: string): string {
 
 function renderBlockHtml(
   block: ContentBlock,
-  assets: Asset[],
+  bundlePaths: Map<string, string>,
   assetBinaries: Map<string, StoredAssetRecord> | undefined,
   standalone: boolean,
+  includeImages: boolean,
 ): string {
   switch (block.type) {
     case 'paragraph':
-      return `<p>${renderInlinesHtml(block.inlines, assets, assetBinaries, standalone)}</p>`;
+      return `<p>${renderInlinesHtml(block.inlines, bundlePaths, assetBinaries, standalone, includeImages)}</p>`;
     case 'heading':
-      return `<h${block.level}>${renderInlinesHtml(block.inlines, assets, assetBinaries, standalone)}</h${block.level}>`;
+      return `<h${block.level}>${renderInlinesHtml(block.inlines, bundlePaths, assetBinaries, standalone, includeImages)}</h${block.level}>`;
     case 'code':
       return renderCodeHtml(block.code, block.language);
     case 'math':
@@ -225,7 +238,7 @@ function renderBlockHtml(
               ? `<input type="checkbox" disabled ${item.checked ? 'checked' : ''} /> `
               : '';
           const inner = item.blocks
-            .map((b) => renderBlockHtml(b, assets, assetBinaries, standalone))
+            .map((b) => renderBlockHtml(b, bundlePaths, assetBinaries, standalone, includeImages))
             .join('');
           return `<li>${check}${inner}</li>`;
         })
@@ -234,7 +247,7 @@ function renderBlockHtml(
     }
     case 'blockquote':
       return `<blockquote>${block.blocks
-        .map((b) => renderBlockHtml(b, assets, assetBinaries, standalone))
+        .map((b) => renderBlockHtml(b, bundlePaths, assetBinaries, standalone, includeImages))
         .join('')}</blockquote>`;
     case 'table': {
       const thead =
@@ -244,9 +257,10 @@ function renderBlockHtml(
                 (cell, i) =>
                   `<th style="text-align:${block.alignments?.[i] ?? 'left'}">${renderInlinesHtml(
                     cell,
-                    assets,
+                    bundlePaths,
                     assetBinaries,
                     standalone,
+                    includeImages,
                   )}</th>`,
               )
               .join('')}</tr></thead>`
@@ -259,9 +273,10 @@ function renderBlockHtml(
                 (cell, i) =>
                   `<td style="text-align:${block.alignments?.[i] ?? 'left'}">${renderInlinesHtml(
                     cell,
-                    assets,
+                    bundlePaths,
                     assetBinaries,
                     standalone,
+                    includeImages,
                   )}</td>`,
               )
               .join('')}</tr>`,
@@ -270,22 +285,28 @@ function renderBlockHtml(
       return `<div class="tv-table-scroll"><table>${thead}${tbody}</table></div>`;
     }
     case 'image': {
-      const src = resolveAssetHref(block.assetId, block.src, assets, assetBinaries, standalone);
-      if (!src) {
-        return `<figure class="tv-image-missing"><figcaption>Image unavailable: ${escapeHtml(
-          block.alt ?? block.src ?? block.assetId ?? 'unknown',
+      const alt = cleanExtractedProseText(block.alt ?? '');
+      if (!includeImages) {
+        return `<figure class="tv-image-missing"><figcaption>Image omitted: ${escapeHtml(
+          alt || 'image',
         )}</figcaption></figure>`;
       }
-      const cap = block.alt ? `<figcaption>${escapeHtml(block.alt)}</figcaption>` : '';
+      const src = resolveAssetHref(block.assetId, block.src, bundlePaths, assetBinaries, standalone);
+      if (!src) {
+        return `<figure class="tv-image-missing"><figcaption>Image unavailable: ${escapeHtml(
+          alt || block.src || block.assetId || 'unknown',
+        )}</figcaption></figure>`;
+      }
+      const cap = alt ? `<figcaption>${escapeHtml(alt)}</figcaption>` : '';
       return `<figure><img src="${escapeHtml(src)}" alt="${escapeHtml(
-        block.alt ?? '',
+        alt,
       )}" loading="lazy" />${cap}</figure>`;
     }
     case 'attachment': {
       const href = resolveAssetHref(
         block.assetId,
         block.url,
-        assets,
+        bundlePaths,
         assetBinaries,
         standalone,
       );
@@ -297,9 +318,11 @@ function renderBlockHtml(
       return `<div class="tv-attachment">📎 ${escapeHtml(block.filename)} (not bundled)</div>`;
     }
     case 'callout': {
-      const title = block.title ? `<div class="tv-callout-title">${escapeHtml(block.title)}</div>` : '';
+      const title = block.title
+        ? `<div class="tv-callout-title">${escapeHtml(cleanExtractedProseText(block.title))}</div>`
+        : '';
       return `<aside class="tv-callout">${title}${block.blocks
-        .map((b) => renderBlockHtml(b, assets, assetBinaries, standalone))
+        .map((b) => renderBlockHtml(b, bundlePaths, assetBinaries, standalone, includeImages))
         .join('')}</aside>`;
     }
     case 'thematic_break':
@@ -324,6 +347,16 @@ export function exportToHtml(
 ): { html: string; exportedMessageCount: number } {
   const messages = selectMessagesForBranchScope(conversation, settings.advanced.branchScope);
   const standalone = settings.html.standalone;
+  const includeImages = settings.pdf.includeImages;
+  const { zipPathByAssetId: bundlePaths } = resolveBundleAssetPaths(
+    conversation.assets,
+    assetBinaries,
+    {
+      includeAttachments: settings.advanced.includeAttachments,
+      includeImages,
+    },
+  );
+  const cleanTitle = cleanTitleOrHeadingText(conversation.title) || conversation.title;
 
   const tocItems: string[] = [];
   const messageCards: string[] = [];
@@ -344,21 +377,29 @@ export function exportToHtml(
           : msg.authorRole ?? 'Other';
 
     const numStr = settings.pdf.includeMessageNumbers ? `<span class="tv-msg-num">#${i + 1}</span>` : '';
-    const tsStr = msg.timestamp
-      ? `<time class="tv-timestamp" datetime="${escapeHtml(msg.timestamp)}">${escapeHtml(
-          msg.timestamp,
-        )}</time>`
-      : '';
+    const tsStr =
+      settings.pdf.includeTimestamps && msg.timestamp
+        ? `<time class="tv-timestamp" datetime="${escapeHtml(msg.timestamp)}">${escapeHtml(
+            msg.timestamp,
+          )}</time>`
+        : '';
 
-    const bodyHtml = msg.blocks
-      .map((b) => renderBlockHtml(b, conversation.assets, assetBinaries, standalone))
-      .join('\n');
+    const renderedBlocks = msg.blocks
+      .map((b) => renderBlockHtml(b, bundlePaths, assetBinaries, standalone, includeImages))
+      .filter(Boolean);
+    const bodyHtml =
+      renderedBlocks.length > 0
+        ? renderedBlocks.join('\n')
+        : msg.rawText
+          ? `<p>${escapeHtml(cleanExtractedProseText(msg.rawText))}</p>`
+          : '';
 
     const citationsHtml =
-      msg.citations.length > 0
+      settings.pdf.includeCitations && msg.citations.length > 0
         ? `<div class="tv-citations"><strong>Citations</strong><ul>${msg.citations
             .map((c) => {
-              const label = escapeHtml(c.title || c.url || c.snippet || c.id);
+              const rawLabel = cleanExtractedProseText(c.title || c.url || c.snippet || c.id);
+              const label = escapeHtml(rawLabel.replace(/\s*\+\s*\d+\s*$/, '').trim() || rawLabel);
               if (c.url && isSafeHttpOrRelativeUrl(c.url)) {
                 return `<li><a href="${escapeHtml(c.url)}" target="_blank" rel="noopener noreferrer">${label}</a></li>`;
               }
@@ -375,7 +416,7 @@ export function exportToHtml(
       }>
         <header class="tv-message-header">
           <div class="tv-role-wrap">${numStr}<span class="tv-role">${escapeHtml(roleLabel)}</span></div>
-          ${tsStr}
+          <div class="tv-header-actions">${tsStr}<button type="button" class="tv-collapse-btn" aria-expanded="true">Collapse</button></div>
         </header>
         <div class="tv-message-body">${bodyHtml}</div>
         ${citationsHtml}
@@ -394,19 +435,20 @@ export function exportToHtml(
     ? `<div class="tv-controls">
         <input id="tv-search" type="search" placeholder="Search messages..." aria-label="Search conversation" />
         <span id="tv-search-count" class="tv-search-count"></span>
+        <button id="tv-collapse-all" type="button">Collapse All</button>
         <button id="tv-theme-toggle" type="button">Toggle Theme</button>
       </div>`
-    : `<div class="tv-controls"><button id="tv-theme-toggle" type="button">Toggle Theme</button></div>`;
+    : `<div class="tv-controls"><button id="tv-collapse-all" type="button">Collapse All</button><button id="tv-theme-toggle" type="button">Toggle Theme</button></div>`;
 
   const html = `<!DOCTYPE html>
 <html lang="en" data-theme="${settings.html.defaultTheme}">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <meta name="threadvault-title" content="${escapeHtml(conversation.title)}" />
+  <meta name="threadvault-title" content="${escapeHtml(cleanTitle)}" />
   <meta name="threadvault-id" content="${escapeHtml(conversation.id)}" />
   <meta name="threadvault-platform" content="${escapeHtml(conversation.platform)}" />
-  <title>${escapeHtml(conversation.title)} — ThreadVault Archive</title>
+  <title>${escapeHtml(cleanTitle)} — ThreadVault Archive</title>
   <style>
     :root {
       --bg: #f8fafc;
@@ -462,7 +504,7 @@ export function exportToHtml(
       color: var(--text);
       min-width: 220px;
     }
-    #tv-theme-toggle {
+    #tv-theme-toggle, #tv-collapse-all {
       padding: 6px 12px;
       border: 1px solid var(--border);
       border-radius: 6px;
@@ -470,6 +512,18 @@ export function exportToHtml(
       color: var(--text);
       cursor: pointer;
     }
+    .tv-header-actions { display: flex; align-items: center; gap: 8px; }
+    .tv-collapse-btn {
+      padding: 2px 8px;
+      font-size: 0.75rem;
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      background: transparent;
+      color: var(--muted);
+      cursor: pointer;
+    }
+    .tv-message.tv-collapsed .tv-message-body,
+    .tv-message.tv-collapsed .tv-citations { display: none; }
     .tv-search-count { font-size: 0.8rem; color: var(--muted); }
     .tv-layout {
       display: flex;
@@ -555,7 +609,9 @@ export function exportToHtml(
       .tv-sidebar { width: 100%; position: static; max-height: 240px; }
     }
     @media print {
-      .tv-topbar .tv-controls, .tv-sidebar { display: none !important; }
+      .tv-topbar .tv-controls, .tv-sidebar, .tv-collapse-btn { display: none !important; }
+      .tv-message.tv-collapsed .tv-message-body,
+      .tv-message.tv-collapsed .tv-citations { display: block !important; }
       body { background: #fff; color: #000; }
       .tv-message { break-inside: avoid-page; border-color: #ccc; }
     }
@@ -564,7 +620,7 @@ export function exportToHtml(
 <body>
   <header class="tv-topbar">
     <div class="tv-title-block">
-      <h1>${escapeHtml(conversation.title)}</h1>
+      <h1>${escapeHtml(cleanTitle)}</h1>
       <div class="tv-meta">Platform: ${escapeHtml(conversation.platform)} · Messages: ${messages.length}${
         conversation.createdAt ? ` · Created: ${escapeHtml(conversation.createdAt)}` : ''
       }</div>
@@ -584,6 +640,33 @@ export function exportToHtml(
         toggle.addEventListener('click', function() {
           var cur = document.documentElement.getAttribute('data-theme');
           document.documentElement.setAttribute('data-theme', cur === 'dark' ? 'light' : 'dark');
+        });
+      }
+      var collapseButtons = document.querySelectorAll('.tv-collapse-btn');
+      for (var c = 0; c < collapseButtons.length; c++) {
+        collapseButtons[c].addEventListener('click', function(ev) {
+          var card = ev.currentTarget.closest('.tv-message');
+          if (!card) return;
+          var collapsed = card.classList.toggle('tv-collapsed');
+          ev.currentTarget.setAttribute('aria-expanded', String(!collapsed));
+          ev.currentTarget.textContent = collapsed ? 'Expand' : 'Collapse';
+        });
+      }
+      var collapseAllBtn = document.getElementById('tv-collapse-all');
+      if (collapseAllBtn) {
+        var allCollapsed = false;
+        collapseAllBtn.addEventListener('click', function() {
+          allCollapsed = !allCollapsed;
+          var cards = document.querySelectorAll('.tv-message');
+          for (var i = 0; i < cards.length; i++) {
+            cards[i].classList.toggle('tv-collapsed', allCollapsed);
+            var btn = cards[i].querySelector('.tv-collapse-btn');
+            if (btn) {
+              btn.setAttribute('aria-expanded', String(!allCollapsed));
+              btn.textContent = allCollapsed ? 'Expand' : 'Collapse';
+            }
+          }
+          collapseAllBtn.textContent = allCollapsed ? 'Expand All' : 'Collapse All';
         });
       }
       var input = document.getElementById('tv-search');

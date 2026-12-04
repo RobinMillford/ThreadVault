@@ -1,5 +1,4 @@
 import type {
-  Asset,
   ContentBlock,
   Conversation,
   InlineNode,
@@ -7,47 +6,84 @@ import type {
 } from '../../core/models/conversation';
 import type { ExportSettings } from '../../core/models/settings';
 import { selectMessagesForBranchScope } from '../../core/branches/branch-builder';
-
-function buildAssetPathMap(assets: Asset[]): Map<string, string> {
-  const map = new Map<string, string>();
-  for (const asset of assets) {
-    const folder = asset.kind === 'image' ? 'images' : 'attachments';
-    map.set(asset.id, `${folder}/${asset.filename}`);
-  }
-  return map;
-}
+import {
+  cleanExtractedProseText,
+  cleanTitleOrHeadingText,
+} from '../../core/normalization/html-parser';
+import type { StoredAssetRecord } from '../../storage/database';
+import { isSafeHttpOrRelativeUrl } from '../../utils/path';
+import { resolveBundleAssetPaths } from '../zip/asset-paths';
 
 function escapeYamlString(val: string): string {
   return `"${val.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\r?\n/g, ' ')}"`;
 }
 
-function renderInlines(inlines: InlineNode[], assetPaths: Map<string, string>): string {
+function cleanCitationLabel(raw: string): string {
+  return cleanExtractedProseText(raw).replace(/\s*\+\s*\d+\s*$/, '').trim() || raw;
+}
+
+function resolveMarkdownAssetTarget(
+  assetId: string | undefined,
+  fallbackUrl: string | undefined,
+  assetPaths: Map<string, string>,
+  fallbackFilename?: string,
+): string {
+  if (assetId) {
+    const rel = assetPaths.get(assetId);
+    if (rel) return `./${rel}`;
+  }
+  if (fallbackUrl && isSafeHttpOrRelativeUrl(fallbackUrl)) {
+    return fallbackUrl;
+  }
+  if (fallbackFilename) {
+    return `./attachments/${fallbackFilename}`;
+  }
+  return '';
+}
+
+function renderInlines(
+  inlines: InlineNode[],
+  assetPaths: Map<string, string>,
+  includeImages: boolean,
+): string {
   return inlines
     .map((node) => {
       switch (node.type) {
         case 'text': {
-          let t = node.text;
           if (node.code) {
-            const ticks = t.includes('`') ? '``' : '`';
-            return `${ticks}${t}${ticks}`;
+            const ticks = node.text.includes('`') ? '``' : '`';
+            return `${ticks}${node.text}${ticks}`;
           }
+          let t = cleanExtractedProseText(node.text);
+          if (!t) return '';
           if (node.bold) t = `**${t}**`;
           if (node.italic) t = `*${t}*`;
           if (node.strikethrough) t = `~~${t}~~`;
           return t;
         }
         case 'link': {
+          const text = cleanExtractedProseText(node.text || node.href);
+          if (!isSafeHttpOrRelativeUrl(node.href)) {
+            return text;
+          }
           const titlePart = node.title ? ` "${node.title.replace(/"/g, '\\"')}"` : '';
-          return `[${node.text}](${node.href}${titlePart})`;
+          return `[${text}](${node.href}${titlePart})`;
         }
         case 'math':
           return `$${node.latex}$`;
         case 'image': {
-          const path = (node.assetId && assetPaths.get(node.assetId)) || node.src || '';
-          return `![${node.alt ?? ''}](${path})`;
+          const alt = cleanExtractedProseText(node.alt ?? '');
+          if (!includeImages) {
+            return `[Image omitted: ${alt || 'image'}]`;
+          }
+          const path = resolveMarkdownAssetTarget(node.assetId, node.src, assetPaths);
+          if (!path) {
+            return `[Image unavailable: ${alt || 'image'}]`;
+          }
+          return `![${alt}](${path})`;
         }
         case 'citation':
-          return `[${node.label}]`;
+          return `[${cleanCitationLabel(node.label)}]`;
         case 'break':
           return '  \n';
       }
@@ -69,13 +105,14 @@ function safeCodeFence(code: string): string {
 function renderBlock(
   block: ContentBlock,
   assetPaths: Map<string, string>,
+  includeImages: boolean,
   indent = '',
 ): string {
   switch (block.type) {
     case 'paragraph':
-      return `${indent}${renderInlines(block.inlines, assetPaths)}`;
+      return `${indent}${renderInlines(block.inlines, assetPaths, includeImages)}`;
     case 'heading':
-      return `${indent}${'#'.repeat(block.level)} ${renderInlines(block.inlines, assetPaths)}`;
+      return `${indent}${'#'.repeat(block.level)} ${renderInlines(block.inlines, assetPaths, includeImages)}`;
     case 'code': {
       const fence = safeCodeFence(block.code);
       const lang = block.language ?? '';
@@ -94,8 +131,8 @@ function renderBlock(
         const rendered = item.blocks
           .map((b, idx) =>
             idx === 0
-              ? renderBlock(b, assetPaths, '')
-              : renderBlock(b, assetPaths, `${indent}   `),
+              ? renderBlock(b, assetPaths, includeImages, '')
+              : renderBlock(b, assetPaths, includeImages, `${indent}   `),
           )
           .join('\n\n');
         lines.push(`${indent}${marker}${check}${rendered}`);
@@ -103,7 +140,9 @@ function renderBlock(
       return lines.join('\n');
     }
     case 'blockquote': {
-      const inner = block.blocks.map((b) => renderBlock(b, assetPaths)).join('\n\n');
+      const inner = block.blocks
+        .map((b) => renderBlock(b, assetPaths, includeImages))
+        .join('\n\n');
       return inner
         .split('\n')
         .map((line) => `${indent}> ${line}`)
@@ -117,7 +156,11 @@ function renderBlock(
       );
       const padRow = (cells: InlineNode[][]) => {
         const row = Array.from({ length: colCount }, (_, i) =>
-          cells[i] ? renderInlines(cells[i]!, assetPaths).replace(/\|/g, '\\|').replace(/\n/g, ' ') : '',
+          cells[i]
+            ? renderInlines(cells[i]!, assetPaths, includeImages)
+                .replace(/\|/g, '\\|')
+                .replace(/\n/g, ' ')
+            : '',
         );
         return `| ${row.join(' | ')} |`;
       };
@@ -135,19 +178,30 @@ function renderBlock(
       return out.join('\n');
     }
     case 'image': {
-      const path = (block.assetId && assetPaths.get(block.assetId)) || block.src || '';
-      const alt = block.alt ?? 'image';
-      const title = block.title ? ` "${block.title.replace(/"/g, '\\"')}"` : '';
+      const alt = cleanExtractedProseText(block.alt ?? 'image');
+      if (!includeImages) {
+        return `[Image omitted: ${alt}]`;
+      }
+      const path = resolveMarkdownAssetTarget(block.assetId, block.src, assetPaths);
+      if (!path) {
+        return `[Image unavailable: ${alt}]`;
+      }
+      const title = block.title ? ` "${cleanExtractedProseText(block.title).replace(/"/g, '\\"')}"` : '';
       return `![${alt}](${path}${title})`;
     }
     case 'attachment': {
-      const path = (block.assetId && assetPaths.get(block.assetId)) || block.url || `attachments/${block.filename}`;
-      return `[Attachment: ${block.filename}](${path})`;
+      const path = resolveMarkdownAssetTarget(
+        block.assetId,
+        block.url,
+        assetPaths,
+        block.filename,
+      );
+      return path ? `[Attachment: ${block.filename}](${path})` : `Attachment: ${block.filename}`;
     }
     case 'callout': {
-      const title = block.title ? `> **${block.title}**\n>\n` : '';
+      const title = block.title ? `> **${cleanExtractedProseText(block.title)}**\n>\n` : '';
       const body = block.blocks
-        .map((b) => renderBlock(b, assetPaths))
+        .map((b) => renderBlock(b, assetPaths, includeImages))
         .join('\n\n')
         .split('\n')
         .map((l) => `> ${l}`)
@@ -170,15 +224,25 @@ function roleLabel(msg: Message): string {
 export function exportToMarkdown(
   conversation: Conversation,
   settings: ExportSettings,
+  assetBinaries?: Map<string, StoredAssetRecord>,
 ): { markdown: string; exportedMessageCount: number } {
   const messages = selectMessagesForBranchScope(conversation, settings.advanced.branchScope);
-  const assetPaths = buildAssetPathMap(conversation.assets);
+  const { zipPathByAssetId: assetPaths } = resolveBundleAssetPaths(
+    conversation.assets,
+    assetBinaries,
+    {
+      includeAttachments: settings.advanced.includeAttachments,
+      includeImages: settings.pdf.includeImages,
+    },
+  );
+  const includeImages = settings.pdf.includeImages;
+  const cleanTitle = cleanTitleOrHeadingText(conversation.title) || conversation.title;
   const parts: string[] = [];
 
   if (settings.markdown.includeFrontmatter) {
     const fm = [
       '---',
-      `title: ${escapeYamlString(conversation.title)}`,
+      `title: ${escapeYamlString(cleanTitle)}`,
       `id: ${escapeYamlString(conversation.id)}`,
       `platform: ${escapeYamlString(conversation.platform)}`,
       ...(conversation.createdAt ? [`createdAt: ${escapeYamlString(conversation.createdAt)}`] : []),
@@ -191,7 +255,7 @@ export function exportToMarkdown(
     parts.push(fm.join('\n'));
   }
 
-  parts.push(`# ${conversation.title}`);
+  parts.push(`# ${cleanTitle}`);
 
   for (let i = 0; i < messages.length; i++) {
     const msg = messages[i]!;
@@ -204,16 +268,25 @@ export function exportToMarkdown(
       msgLines.push(`*Timestamp: ${msg.timestamp}*`);
     }
 
+    let renderedAnyBlock = false;
     for (const block of msg.blocks) {
-      const rendered = renderBlock(block, assetPaths);
-      if (rendered) msgLines.push(rendered);
+      const rendered = renderBlock(block, assetPaths, includeImages);
+      if (rendered) {
+        msgLines.push(rendered);
+        renderedAnyBlock = true;
+      }
+    }
+    if (!renderedAnyBlock && msg.rawText) {
+      msgLines.push(cleanExtractedProseText(msg.rawText));
     }
 
     if (settings.markdown.includeCitations && msg.citations.length > 0) {
       const citLines = ['**Citations:**'];
       for (const c of msg.citations) {
-        const label = c.title || c.url || c.snippet || c.id;
-        citLines.push(c.url ? `- [${label}](${c.url})` : `- ${label}`);
+        const label = cleanCitationLabel(c.title || c.url || c.snippet || c.id);
+        citLines.push(
+          c.url && isSafeHttpOrRelativeUrl(c.url) ? `- [${label}](${c.url})` : `- ${label}`,
+        );
       }
       msgLines.push(citLines.join('\n'));
     }

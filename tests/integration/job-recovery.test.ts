@@ -263,4 +263,55 @@ describe('Persistent Export Job Manager & Checkpoint Recovery', () => {
     const failed = await getJob(jobId);
     expect(failed?.stage).toBe('failed');
   });
+
+  it('records large-export safeguard warnings for >= 100 messages and keeps relative HTML paths inside ZIP', async () => {
+    const largeConv = generateSyntheticConversation({ messageCount: 105 });
+    largeConv.extraction = {
+      route: 'chatgpt_dom',
+      completeness: 'complete',
+      sourceMessageCount: 105,
+      extractedMessageCount: 105,
+      missingMessageCount: 0,
+      warnings: [],
+      adapterVersion: 'test',
+    };
+    await saveConversation(largeConv);
+
+    const jobId = 'job-large-safeguard';
+    const settings = {
+      ...DEFAULT_EXPORT_SETTINGS,
+      formats: ['markdown', 'html', 'json', 'zip'] as ExportJob['requestedFormats'],
+    };
+
+    await createJob({
+      id: jobId,
+      conversationId: largeConv.id,
+      conversationTitle: largeConv.title,
+      requestedFormats: settings.formats,
+      settings,
+      stage: 'queued',
+      messagesDiscovered: largeConv.messages.length,
+      messagesProcessed: 0,
+      assetsTotal: 0,
+      assetsProcessed: 0,
+      totalChunks: 0,
+      completedChunks: [],
+      failedChunks: [],
+      retryCount: 0,
+      generatedFiles: [],
+      warnings: [],
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    });
+
+    const files = await runExportJob(jobId, { typstEngine: engine });
+    expect(files.map((f) => f.format)).toEqual(['markdown', 'html', 'json', 'zip']);
+
+    const completed = await getJob(jobId);
+    expect(completed?.stage).toBe('ready');
+    expect(completed?.verification?.passed).toBe(true);
+    expect(completed?.warnings.some((w) => /Large live-DOM capture \(105 messages/i.test(w))).toBe(
+      true,
+    );
+  });
 });

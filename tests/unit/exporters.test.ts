@@ -122,4 +122,144 @@ describe('Markdown, HTML, JSON, and ZIP Exporters', () => {
     expect(sanitizeZipRelativePath('../../etc/passwd')).toBe('etc/passwd');
     expect(sanitizeZipRelativePath('/..\\..\\secret.txt')).toBe('secret.txt');
   });
+
+  it('maintains relative asset path parity across Markdown, non-standalone HTML, and deduplicated ZIP entries with clean prose & HTML sanitization', async () => {
+    const [baseConv] = parseOfficialChatGptExport(SAMPLE_CHATGPT_JSON);
+    const conv = structuredClone(baseConv!);
+    conv.title = '☑ Parity Archive';
+    const pngBytes = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
+
+    // Add duplicate checksum image & external-only missing image + stray glyphs / currency escaping / untrusted <script>
+    conv.assets = [
+      {
+        id: 'img-a',
+        filename: 'photo.png',
+        mimeType: 'image/png',
+        size: pngBytes.byteLength,
+        checksum: 'samehash',
+        kind: 'image',
+        sourceUrl: 'https://cdn.example.com/a.png',
+        status: 'available',
+      },
+      {
+        id: 'img-dup',
+        filename: 'photo_copy.png',
+        mimeType: 'image/png',
+        size: pngBytes.byteLength,
+        checksum: 'samehash',
+        kind: 'image',
+        sourceUrl: 'https://cdn.example.com/dup.png',
+        status: 'available',
+      },
+      {
+        id: 'img-ext',
+        filename: 'missing.png',
+        mimeType: 'image/png',
+        size: 0,
+        kind: 'image',
+        sourceUrl: 'https://cdn.example.com/external.png',
+        status: 'external_only',
+      },
+    ];
+
+    conv.messages[0]!.blocks = [
+      {
+        type: 'paragraph',
+        inlines: [
+          { type: 'text', text: '☑ Budget grew from \\$456.3 billion <script>alert(1)</script>' },
+        ],
+      },
+      {
+        type: 'image',
+        assetId: 'img-a',
+        src: 'https://cdn.example.com/a.png',
+        alt: 'Photo A',
+      },
+      {
+        type: 'image',
+        assetId: 'img-dup',
+        src: 'https://cdn.example.com/dup.png',
+        alt: 'Photo Dup',
+      },
+      {
+        type: 'image',
+        assetId: 'img-ext',
+        src: 'https://cdn.example.com/external.png',
+        alt: 'Photo Ext',
+      },
+    ];
+    conv.messages[0]!.citations = [
+      { id: 'c1', index: 1, title: 'Prothomalo+1', url: 'https://prothomalo.com' },
+    ];
+
+    const assetBinaries = new Map<string, StoredAssetRecord>([
+      [
+        'img-a',
+        {
+          id: 'img-a',
+          conversationId: conv.id,
+          filename: 'photo.png',
+          mimeType: 'image/png',
+          size: pngBytes.byteLength,
+          checksum: 'samehash',
+          bytes: pngBytes,
+          createdAt: new Date().toISOString(),
+        },
+      ],
+      [
+        'img-dup',
+        {
+          id: 'img-dup',
+          conversationId: conv.id,
+          filename: 'photo_copy.png',
+          mimeType: 'image/png',
+          size: pngBytes.byteLength,
+          checksum: 'samehash',
+          bytes: pngBytes,
+          createdAt: new Date().toISOString(),
+        },
+      ],
+    ]);
+
+    const { markdown } = exportToMarkdown(conv, ALL_BRANCH_SETTINGS, assetBinaries);
+    expect(markdown).toContain('title: "Parity Archive"');
+    expect(markdown).toContain('![Photo A](./images/photo.png)');
+    // Checksum-deduplicated second image resolves to the same canonical ZIP relative path
+    expect(markdown).toContain('![Photo Dup](./images/photo.png)');
+    // Unbundled external image falls back to its URL instead of broken local path
+    expect(markdown).toContain('![Photo Ext](https://cdn.example.com/external.png)');
+    expect(markdown).toContain('$456.3 billion');
+    expect(markdown).not.toContain('\\$456.3');
+    expect(markdown).not.toContain('☑');
+    expect(markdown).toContain('- [Prothomalo](https://prothomalo.com)');
+    expect(markdown).not.toContain('Prothomalo+1');
+
+    const nonStandaloneHtmlSettings: ExportSettings = {
+      ...ALL_BRANCH_SETTINGS,
+      html: { ...ALL_BRANCH_SETTINGS.html, standalone: false },
+    };
+    const { html } = exportToHtml(conv, nonStandaloneHtmlSettings, assetBinaries);
+    expect(html).toContain('src="./images/photo.png"');
+    expect(html).toContain('src="https://cdn.example.com/external.png"');
+    expect(html).toContain('tv-collapse-btn');
+    expect(html).toContain('tv-collapse-all');
+    expect(html).not.toContain('<script>alert(1)</script>');
+    expect(html).toContain('&lt;script&gt;alert(1)&lt;/script&gt;');
+    expect(html).not.toContain('Prothomalo+1');
+
+    const zipBlob = await packageZipArchive({
+      conversation: conv,
+      files: [
+        { format: 'markdown', filename: 'conversation.md', blob: new Blob([markdown]) },
+        { format: 'html', filename: 'conversation.html', blob: new Blob([html]) },
+      ],
+      assets: assetBinaries,
+      includeAttachments: true,
+    });
+    const reader = new ZipReader(new BlobReader(zipBlob));
+    const zipNames = (await reader.getEntries()).map((e) => e.filename);
+    await reader.close();
+    expect(zipNames).toContain('images/photo.png');
+    expect(zipNames).not.toContain('images/photo_copy.png');
+  });
 });

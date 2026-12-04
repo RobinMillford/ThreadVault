@@ -3,7 +3,7 @@ import type { Conversation } from '../../core/models/conversation';
 import type { VerificationReport } from '../../core/models/job';
 import type { ExportFormat } from '../../core/models/settings';
 import type { StoredAssetRecord } from '../../storage/database';
-import { sanitizeZipRelativePath } from '../../utils/path';
+import { makeUniqueBundlePath, resolveBundleAssetPaths } from './asset-paths';
 
 export interface ZipBundleInput {
   conversation: Conversation;
@@ -15,60 +15,32 @@ export interface ZipBundleInput {
   assets: Map<string, StoredAssetRecord>;
   verification?: VerificationReport;
   includeAttachments: boolean;
+  includeImages?: boolean;
+  warnings?: string[];
 }
 
 export async function packageZipArchive(input: ZipBundleInput): Promise<Blob> {
   const writer = new ZipWriter(new BlobWriter('application/zip'));
   const usedPaths = new Set<string>();
 
-  const uniquePath = (rawPath: string): string => {
-    const safe = sanitizeZipRelativePath(rawPath);
-    if (!usedPaths.has(safe)) {
-      usedPaths.add(safe);
-      return safe;
-    }
-    const dot = safe.lastIndexOf('.');
-    const base = dot > 0 ? safe.slice(0, dot) : safe;
-    const ext = dot > 0 ? safe.slice(dot) : '';
-    let counter = 2;
-    while (usedPaths.has(`${base}_${counter}${ext}`)) {
-      counter++;
-    }
-    const finalPath = `${base}_${counter}${ext}`;
-    usedPaths.add(finalPath);
-    return finalPath;
-  };
-
   for (const file of input.files) {
     if (file.format === 'zip') continue;
-    const entryName = uniquePath(file.filename);
+    const entryName = makeUniqueBundlePath(file.filename, usedPaths);
     await writer.add(entryName, new BlobReader(file.blob));
   }
 
-  // Deduplicate assets by checksum so identical binaries aren't written twice
-  const writtenChecksums = new Set<string>();
-  const missingAssets: Array<{ id: string; filename: string; reason: string }> = [];
+  const { zipEntries, missingAssets } = resolveBundleAssetPaths(
+    input.conversation.assets,
+    input.assets,
+    {
+      includeAttachments: input.includeAttachments,
+      includeImages: input.includeImages ?? true,
+    },
+  );
 
-  for (const assetMeta of input.conversation.assets) {
-    if (assetMeta.kind === 'attachment' && !input.includeAttachments) {
-      continue;
-    }
-    const stored = input.assets.get(assetMeta.id);
-    if (!stored) {
-      missingAssets.push({
-        id: assetMeta.id,
-        filename: assetMeta.filename,
-        reason: assetMeta.errorMessage ?? 'Binary asset not available locally.',
-      });
-      continue;
-    }
-    if (writtenChecksums.has(stored.checksum)) {
-      continue;
-    }
-    writtenChecksums.add(stored.checksum);
-    const folder = assetMeta.kind === 'image' ? 'images' : 'attachments';
-    const path = uniquePath(`${folder}/${assetMeta.filename}`);
-    await writer.add(path, new Uint8ArrayReader(stored.bytes));
+  for (const entry of zipEntries) {
+    const entryPath = makeUniqueBundlePath(entry.zipPath, usedPaths);
+    await writer.add(entryPath, new Uint8ArrayReader(entry.stored.bytes));
   }
 
   const exportReport = {
@@ -78,15 +50,21 @@ export async function packageZipArchive(input: ZipBundleInput): Promise<Blob> {
     title: input.conversation.title,
     platform: input.conversation.platform,
     messageCount: input.conversation.messages.length,
-    includedFiles: input.files.map((f) => f.filename),
-    assetsIncluded: writtenChecksums.size,
+    includedFiles: input.files.filter((f) => f.format !== 'zip').map((f) => f.filename),
+    assetsIncluded: zipEntries.length,
     missingAssets,
+    warnings: Array.from(
+      new Set([
+        ...(input.warnings ?? []),
+        ...(input.verification?.warnings ?? []),
+      ]),
+    ),
     extraction: input.conversation.extraction,
     verification: input.verification,
   };
 
   await writer.add(
-    uniquePath('export-report.json'),
+    makeUniqueBundlePath('export-report.json', usedPaths),
     new TextReader(JSON.stringify(exportReport, null, 2)),
   );
 
