@@ -102,8 +102,8 @@ export default defineContentScript({
 
         extractConversationFromDocument(document, window.location.href, {
           autoScrollToLoad: msg.autoScrollToLoad,
-          maxScrollSteps: 30,
-          scrollDelayMs: 350,
+          maxScrollSteps: 200,
+          scrollDelayMs: 180,
         })
           .then(async (conversation) => {
             if (conversation.messages.length === 0) {

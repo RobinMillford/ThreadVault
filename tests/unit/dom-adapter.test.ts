@@ -266,4 +266,108 @@ describe('ChatGPT DOM Adapter', () => {
     );
     expect(msg.rawText).not.toContain('The Daily Star+1');
   });
+
+  it('captures 4+ turns across conversation-turn-list wrappers and mixed role/turn selectors with rich images, tables, and lists', async () => {
+    const multiTurnHtml = `
+      <html><head><title>University of Wurzburg | ChatGPT</title></head><body><main>
+        <div data-testid="conversation-turn-list">
+          <article data-testid="conversation-turn-1">
+            <div data-message-author-role="user" data-message-id="m-u1"><p>tell me about university of wurzburg</p></div>
+          </article>
+          <article data-testid="conversation-turn-2">
+            <div data-message-author-role="assistant" data-message-id="m-a1">
+              <div class="carousel"><img src="https://images.openai.com/static-rsc-4/campus?purpose=inline" alt="JMU Campus" width="800" height="500" /></div>
+              <div class="markdown prose">
+                <h2>University of Würzburg</h2>
+                <table><thead><tr><th>Area</th><th>Strength</th></tr></thead><tbody><tr><td>Physics</td><td>Quantum optics</td></tr></tbody></table>
+                <ul><li>10 faculties</li><li>25,000+ students</li></ul>
+              </div>
+            </div>
+          </article>
+          <div data-message-author-role="user" data-message-id="m-u2"><p>tell me about PhD funding</p></div>
+          <div data-turn="assistant" data-message-id="m-a2">
+            <div class="markdown prose">
+              <p>PhD positions often follow TV-L E13.</p>
+              <ol><li>Individual doctorate</li><li>Structured graduate school</li></ol>
+            </div>
+          </div>
+        </div>
+      </main></body></html>
+    `;
+
+    const doc = new DOMParser().parseFromString(multiTurnHtml, 'text/html');
+    const conv = await extractConversationFromDocument(doc, 'https://chatgpt.com/c/wurzburg-4');
+
+    expect(conv.messages).toHaveLength(4);
+    expect(conv.messages.map((m) => m.id)).toEqual(['m-u1', 'm-a1', 'm-u2', 'm-a2']);
+    expect(conv.messages.map((m) => m.role)).toEqual(['user', 'assistant', 'user', 'assistant']);
+    expect(conv.assets.map((a) => a.sourceUrl)).toEqual([
+      'https://images.openai.com/static-rsc-4/campus?purpose=inline',
+    ]);
+    expect(conv.messages[1]?.blocks.some((b) => b.type === 'table')).toBe(true);
+    expect(conv.messages[1]?.blocks.some((b) => b.type === 'list')).toBe(true);
+    expect(conv.messages[3]?.blocks.some((b) => b.type === 'list')).toBe(true);
+    expect(conv.extraction?.completeness).toBe('complete');
+  });
+
+  it('collects virtualized turns incrementally across upward/downward scroll sweeps and reports partial when step limit cuts off', async () => {
+    const virtualHtml = `
+      <html><head><title>Virtualized Thread | ChatGPT</title></head><body>
+        <div id="outer-scroller" class="overflow-y-auto">
+          <main id="thread-main"></main>
+        </div>
+      </body></html>
+    `;
+    const doc = new DOMParser().parseFromString(virtualHtml, 'text/html');
+    const scroller = doc.getElementById('outer-scroller') as HTMLElement;
+    const main = doc.getElementById('thread-main')!;
+
+    const renderWindow = (top: number) => {
+      if (top < 600) {
+        main.innerHTML = `
+          <article data-testid="conversation-turn-1"><div data-message-author-role="user" data-message-id="v-1"><p>Q1</p><pre class="overflow-y-auto"><code>code</code></pre></div></article>
+          <article data-testid="conversation-turn-2"><div data-message-author-role="assistant" data-message-id="v-2"><div class="markdown"><p>A1</p></div></div></article>
+        `;
+      } else {
+        main.innerHTML = `
+          <article data-testid="conversation-turn-3"><div data-message-author-role="user" data-message-id="v-3"><p>Q2</p></div></article>
+          <article data-testid="conversation-turn-4"><div data-message-author-role="assistant" data-message-id="v-4"><div class="markdown"><p>A2</p></div></div></article>
+        `;
+      }
+    };
+
+    let currentTop = 900;
+    Object.defineProperty(scroller, 'clientHeight', { value: 600, configurable: true });
+    Object.defineProperty(scroller, 'scrollHeight', { value: 1800, configurable: true });
+    Object.defineProperty(scroller, 'scrollTop', {
+      get: () => currentTop,
+      set: (val: number) => {
+        currentTop = val;
+        renderWindow(currentTop);
+      },
+      configurable: true,
+    });
+    renderWindow(currentTop);
+
+    const fullConv = await extractConversationFromDocument(doc, 'https://chatgpt.com/c/virt-1', {
+      autoScrollToLoad: true,
+      maxScrollSteps: 20,
+      scrollDelayMs: 0,
+    });
+
+    expect(fullConv.messages.map((m) => m.id)).toEqual(['v-1', 'v-2', 'v-3', 'v-4']);
+    expect(fullConv.extraction?.completeness).toBe('complete');
+    expect(fullConv.extraction?.extractedMessageCount).toBe(4);
+
+    // Simulate step limit cutting off mid-sweep from top
+    currentTop = 900;
+    renderWindow(currentTop);
+    const partialConv = await extractConversationFromDocument(doc, 'https://chatgpt.com/c/virt-2', {
+      autoScrollToLoad: true,
+      maxScrollSteps: 1,
+      scrollDelayMs: 0,
+    });
+    expect(partialConv.extraction?.completeness).toBe('partial');
+    expect(partialConv.extraction?.warnings.some((w) => /step limit/i.test(w))).toBe(true);
+  });
 });

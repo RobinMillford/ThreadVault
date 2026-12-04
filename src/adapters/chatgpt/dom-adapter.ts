@@ -26,7 +26,7 @@ import {
 } from '../../utils/image';
 import { isSafeHttpOrRelativeUrl, sanitizeFilename } from '../../utils/path';
 
-export const DOM_ADAPTER_VERSION = '2026-12-04.v3';
+export const DOM_ADAPTER_VERSION = '2026-12-04.v4';
 
 export interface DomExtractionOptions {
   autoScrollToLoad?: boolean;
@@ -122,22 +122,111 @@ function findMainRoot(doc: Document): Element | null {
   return doc.querySelector('main, [role="main"]');
 }
 
-function findConversationScrollContainer(doc: Document): HTMLElement | null {
-  const root = findMainRoot(doc) ?? doc.body;
-  if (!root) return null;
-  const candidates = [
-    root.querySelector('[data-scroll-root]'),
-    root.querySelector('[class*="overflow-y-auto"]'),
-    root.querySelector('[class*="overflow-y-scroll"]'),
-    root.parentElement,
-    root,
-  ];
-  for (const c of candidates) {
-    if (c instanceof HTMLElement && c.scrollHeight > c.clientHeight + 20) {
-      return c;
+function isIgnoredChromeContainer(el: Element): boolean {
+  if (el.closest('form, nav, header, footer, aside, [role="navigation"]')) return true;
+  if (el.querySelector('textarea, [contenteditable="true"]')) return true;
+  return false;
+}
+
+function getSafeComputedOverflowY(el: Element): string {
+  try {
+    return el.ownerDocument?.defaultView?.getComputedStyle(el)?.overflowY ?? '';
+  } catch {
+    return '';
+  }
+}
+
+function isScrollableElement(el: HTMLElement, doc: Document): boolean {
+  if (el.scrollHeight <= el.clientHeight + 20) return false;
+  if (el === doc.documentElement || el === doc.body || el === doc.scrollingElement) {
+    return true;
+  }
+  const cls = typeof el.className === 'string' ? el.className : '';
+  const overflowY = getSafeComputedOverflowY(el);
+  return (
+    el.hasAttribute('data-scroll-root') ||
+    /overflow-y-(?:auto|scroll)/.test(cls) ||
+    /^(?:auto|scroll|overlay)$/i.test(overflowY) ||
+    el.tagName.toLowerCase() === 'main'
+  );
+}
+
+function findConversationScrollContainers(doc: Document, anchorEl?: Element): HTMLElement[] {
+  const seen = new Set<HTMLElement>();
+  const ordered: HTMLElement[] = [];
+
+  const addIfScrollable = (el: Element | null | undefined) => {
+    if (!(el instanceof HTMLElement) || seen.has(el)) return;
+    if (isScrollableElement(el, doc)) {
+      seen.add(el);
+      ordered.push(el);
+    }
+  };
+
+  // 1. Walk UP from an anchor turn element to find its true enclosing scroll container(s)
+  let cur: Element | null = anchorEl ?? findMainRoot(doc) ?? doc.body;
+  while (cur) {
+    addIfScrollable(cur);
+    cur = cur.parentElement;
+  }
+
+  // 2. Check main / scroll-root containers (avoiding nested scrollers inside individual turns)
+  const mainRoot = findMainRoot(doc) ?? doc.body;
+  if (mainRoot) {
+    for (const candidate of Array.from(
+      mainRoot.querySelectorAll('[data-scroll-root], [class*="overflow-y-auto"], [class*="overflow-y-scroll"]'),
+    )) {
+      if (candidate.closest('[data-testid^="conversation-turn-"], [data-message-author-role], pre, table')) {
+        continue;
+      }
+      addIfScrollable(candidate);
     }
   }
-  return doc.documentElement;
+
+  addIfScrollable(doc.scrollingElement);
+  addIfScrollable(doc.documentElement);
+
+  // Prefer the container that wraps turns and has the largest scrollable delta
+  ordered.sort((a, b) => {
+    const aWraps = anchorEl && a.contains(anchorEl) ? 1 : 0;
+    const bWraps = anchorEl && b.contains(anchorEl) ? 1 : 0;
+    if (aWraps !== bWraps) return bWraps - aWraps;
+    return b.scrollHeight - b.clientHeight - (a.scrollHeight - a.clientHeight);
+  });
+
+  return ordered;
+}
+
+function findConversationScrollContainer(doc: Document, anchorEl?: Element): HTMLElement | null {
+  return findConversationScrollContainers(doc, anchorEl)[0] ?? doc.documentElement;
+}
+
+function isNonTurnWrapperContainer(el: Element): boolean {
+  const testId = el.getAttribute('data-testid') ?? '';
+  if (
+    testId.startsWith('conversation-turn-') &&
+    !/conversation-turn-\d+/i.test(testId) &&
+    el.querySelector('[data-testid^="conversation-turn-"], [data-message-author-role], article')
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function sortElementsInDocumentOrder(elements: Element[]): Element[] {
+  return [...elements].sort((a, b) => {
+    if (a === b) return 0;
+    const pos = a.compareDocumentPosition(b);
+    // DOCUMENT_POSITION_FOLLOWING (4) => a precedes b
+    if ((pos & 4) !== 0) return -1;
+    // DOCUMENT_POSITION_PRECEDING (2) => b precedes a
+    if ((pos & 2) !== 0) return 1;
+    return 0;
+  });
+}
+
+function overlapsExistingElements(el: Element, existing: Element[]): boolean {
+  return existing.some((item) => item === el || item.contains(el) || el.contains(item));
 }
 
 function extractTurnsFromDom(doc: Document): {
@@ -147,28 +236,62 @@ function extractTurnsFromDom(doc: Document): {
   warnings: string[];
 } {
   const warnings: string[] = [];
+  const searchScope = findMainRoot(doc) ?? doc;
 
-  // Strategy 1 (modern ChatGPT): [data-testid^="conversation-turn-"]
-  const turnWrappers = filterOutNestedElements(
-    Array.from(
-      doc.querySelectorAll(
-        'article[data-testid^="conversation-turn-"], [data-testid^="conversation-turn-"]',
-      ),
+  // Strategy 1 (modern ChatGPT + hybrid wrapper merge):
+  // Collect [data-testid^="conversation-turn-"] wrappers plus any un-wrapped explicit role/turn blocks in <main>
+  const rawTurnWrappers = Array.from(
+    doc.querySelectorAll(
+      'article[data-testid^="conversation-turn-"], [data-testid^="conversation-turn-"]',
+    ),
+  ).filter((el) => !isNonTurnWrapperContainer(el) && !isIgnoredChromeContainer(el));
+  const turnWrappers = filterOutNestedElements(rawTurnWrappers);
+
+  const explicitRoleSelector =
+    'div[data-message-author-role], [data-message-author-role], li[data-message-role], [data-message-role], [data-turn="user"], [data-turn="assistant"], [data-chatgpt-search-unit-key$=":user"], [data-chatgpt-search-unit-key$=":assistant"]';
+  const explicitRoleEls = filterOutNestedElements(
+    Array.from(searchScope.querySelectorAll(explicitRoleSelector)).filter(
+      (el) => !isIgnoredChromeContainer(el),
     ),
   );
+
+  // Also check bare <article> elements inside <main> that are not wrapped by conversation-turn-* or role nodes
+  const extraArticleEls = filterOutNestedElements(
+    Array.from(searchScope.querySelectorAll('article')).filter((el) => {
+      if (isIgnoredChromeContainer(el)) return false;
+      const text = (el.textContent ?? '').trim();
+      if (!text) return false;
+      return Boolean(
+        el.querySelector(
+          '.markdown, [data-testid="message-text"], .whitespace-pre-wrap, [data-message-id], p, pre, ul, ol, table',
+        ),
+      );
+    }),
+  );
+
   if (turnWrappers.length > 0) {
+    const combinedRoots = [...turnWrappers];
+    for (const rel of explicitRoleEls) {
+      if (!overlapsExistingElements(rel, combinedRoots)) {
+        combinedRoots.push(rel);
+      }
+    }
+    for (const art of extraArticleEls) {
+      if (!overlapsExistingElements(art, combinedRoots)) {
+        combinedRoots.push(art);
+      }
+    }
+
+    const orderedRoots = sortElementsInDocumentOrder(combinedRoots);
     const turns: AdapterTurnElement[] = [];
-    for (const wrapper of turnWrappers) {
+
+    for (const wrapper of orderedRoots) {
       const testId = wrapper.getAttribute('data-testid') ?? '';
       const turnMatch = testId.match(/conversation-turn-(\d+)/);
       const turnIndex = turnMatch ? Number(turnMatch[1]) : undefined;
 
       const roleNodes = filterOutNestedElements(
-        Array.from(
-          wrapper.querySelectorAll(
-            '[data-message-author-role], li[data-message-role], [data-message-role], [data-chatgpt-search-unit-key$=":user"], [data-chatgpt-search-unit-key$=":assistant"]',
-          ),
-        ),
+        Array.from(wrapper.querySelectorAll(explicitRoleSelector)),
       );
       if (roleNodes.length === 1) {
         const rn = roleNodes[0]!;
@@ -214,7 +337,7 @@ function extractTurnsFromDom(doc: Document): {
           });
         }
       } else {
-        const { role, authorRole } = inferRoleFromElement(wrapper, 'assistant');
+        const { role, authorRole } = inferRoleFromElement(wrapper, turns.length % 2 === 0 ? 'user' : 'assistant');
         turns.push({
           element: wrapper,
           turnIndex,
@@ -225,20 +348,22 @@ function extractTurnsFromDom(doc: Document): {
         });
       }
     }
-    return { turns, strategy: 'turn-articles-v2', isHeuristicFallback: false, warnings };
+    return { turns, strategy: 'turn-articles-v3', isHeuristicFallback: false, warnings };
   }
 
-  // Strategy 2: Explicit role-marked message elements
-  const roleEls = filterOutNestedElements(
-    Array.from(
-      doc.querySelectorAll(
-        'div[data-message-author-role], [data-message-author-role], li[data-message-role], [data-message-role], [data-turn="user"], [data-turn="assistant"]',
-      ),
-    ),
-  );
-  if (roleEls.length > 0) {
-    const turns: AdapterTurnElement[] = roleEls.map((el) => {
-      const { role, authorRole } = inferRoleFromElement(el, 'other');
+  // Strategy 2: Explicit role-marked / search-unit / main article message elements
+  if (explicitRoleEls.length > 0) {
+    const combined = [...explicitRoleEls];
+    for (const art of extraArticleEls) {
+      if (!overlapsExistingElements(art, combined)) {
+        combined.push(art);
+      }
+    }
+    const ordered = sortElementsInDocumentOrder(combined);
+    const hasSearchUnitOnly =
+      ordered.every((el) => el.hasAttribute('data-chatgpt-search-unit-key'));
+    const turns: AdapterTurnElement[] = ordered.map((el, idx) => {
+      const { role, authorRole } = inferRoleFromElement(el, idx % 2 === 0 ? 'user' : 'assistant');
       return {
         element: el,
         messageId: el.getAttribute('data-message-id') ?? undefined,
@@ -248,16 +373,21 @@ function extractTurnsFromDom(doc: Document): {
         timestamp: el.querySelector('time[datetime]')?.getAttribute('datetime') ?? undefined,
       };
     });
-    return { turns, strategy: 'role-attributes-v2', isHeuristicFallback: false, warnings };
+    return {
+      turns,
+      strategy: hasSearchUnitOnly ? 'search-unit-key-v1' : 'role-attributes-v3',
+      isHeuristicFallback: false,
+      warnings,
+    };
   }
 
-  // Strategy 3: ChatGPT search unit key selectors
+  // Strategy 3: ChatGPT search unit key selectors anywhere in document (outside <main> fallback)
   const searchUnitEls = filterOutNestedElements(
     Array.from(
       doc.querySelectorAll(
         '[data-chatgpt-search-unit-key$=":user"], [data-chatgpt-search-unit-key$=":assistant"]',
       ),
-    ),
+    ).filter((el) => !isIgnoredChromeContainer(el)),
   );
   if (searchUnitEls.length > 0) {
     const turns: AdapterTurnElement[] = searchUnitEls.map((el) => {
@@ -275,9 +405,10 @@ function extractTurnsFromDom(doc: Document): {
   }
 
   // Strategy 4: [data-message-id] blocks across main / role="main" / document
-  const searchScope = findMainRoot(doc) ?? doc;
   const msgIdEls = filterOutNestedElements(
-    Array.from(searchScope.querySelectorAll('[data-message-id]')),
+    Array.from(searchScope.querySelectorAll('[data-message-id]')).filter(
+      (el) => !isIgnoredChromeContainer(el),
+    ),
   );
   if (msgIdEls.length > 0) {
     warnings.push(
@@ -308,8 +439,7 @@ function extractTurnsFromDom(doc: Document): {
         ),
       ),
     ).filter((el) => {
-      if (el.closest('form, nav, header, footer, aside, [role="navigation"]')) return false;
-      if (el.querySelector('textarea, [contenteditable="true"]')) return false;
+      if (isIgnoredChromeContainer(el)) return false;
       const text = (el.textContent ?? '').trim();
       return text.length > 0;
     });
@@ -792,9 +922,13 @@ function extractDomMessageBody(
 
 function detectDomCompleteness(
   doc: Document,
-  turns: AdapterTurnElement[],
+  turns: Array<Pick<AdapterTurnElement, 'turnIndex'>>,
   scrollContainer: HTMLElement | null,
   isHeuristicFallback: boolean,
+  scrollStats?: {
+    didAutoScroll?: boolean;
+    hitScrollLimit?: boolean;
+  },
 ): { completeness: ExtractionCompleteness; warnings: string[]; missingEstimate: number } {
   const warnings: string[] = [];
   let missingEstimate = 0;
@@ -822,7 +956,7 @@ function detectDomCompleteness(
       if (possibleMissing > 0) {
         missingEstimate += possibleMissing;
         warnings.push(
-          `Earliest rendered turn index is ${firstIdx}; older messages may not be loaded in the DOM.`,
+          `Earliest rendered turn index is ${firstIdx} (${turns.length} DOM turn(s) extracted); older messages may not be loaded in the DOM.`,
         );
       }
     }
@@ -831,16 +965,23 @@ function detectDomCompleteness(
       if (gap > 1) {
         missingEstimate += gap - 1;
         warnings.push(
-          `Detected non-contiguous turn gap between turn ${indices[i - 1]} and ${indices[i]} (possible DOM virtualization).`,
+          `Detected non-contiguous turn gap between turn ${indices[i - 1]} and ${indices[i]} after extracting ${turns.length} DOM turn(s) (possible DOM virtualization).`,
         );
       }
     }
   }
 
-  // Check 2: Scroll container has significant content above viewport or active loading / truncated UI
-  if (scrollContainer && scrollContainer.scrollTop > 120) {
+  // Check 2: Scroll container has significant content above viewport (when auto-scroll did not sweep) or scroll limit reached
+  const hasScrolledPastTopWithoutSweep =
+    !scrollStats?.didAutoScroll && scrollContainer !== null && scrollContainer.scrollTop > 120;
+  if (hasScrolledPastTopWithoutSweep) {
     warnings.push(
-      'Page scroll position is not at the very top; earlier messages may be lazy-loaded or virtualized.',
+      `Page scroll position is not at the very top (${turns.length} DOM turn(s) extracted); earlier messages may be lazy-loaded or virtualized.`,
+    );
+  }
+  if (scrollStats?.hitScrollLimit) {
+    warnings.push(
+      `Auto-scroll reached the step limit while sweeping a long thread (${turns.length} DOM turn(s) extracted); additional turns may remain unloaded. Use Official Archive Import (.json / .zip) for complete history.`,
     );
   }
   const hasLoadingSpinner = Boolean(
@@ -873,7 +1014,8 @@ function detectDomCompleteness(
     missingEstimate > 0 ||
     hasLoadingSpinner ||
     truncatedControls.length > 0 ||
-    (scrollContainer !== null && scrollContainer.scrollTop > 120);
+    Boolean(scrollStats?.hitScrollLimit) ||
+    hasScrolledPastTopWithoutSweep;
 
   if (isPartial || isHeuristicFallback) {
     warnings.push(
@@ -890,56 +1032,282 @@ function detectDomCompleteness(
   return { completeness, warnings, missingEstimate };
 }
 
+interface AccumulatedTurnRecord {
+  key: string;
+  element: Element;
+  turnIndex?: number;
+  messageId?: string;
+  role: MessageRole;
+  authorRole: string;
+  modelSlug?: string;
+  timestamp?: string;
+  strategy: string;
+  isHeuristicFallback: boolean;
+  textSignature: string;
+  sourceLength: number;
+  blocks: ContentBlock[];
+  citations: Citation[];
+  images: Array<{ src: string; alt?: string }>;
+  discoveryOrder: number;
+}
+
+function buildContentSignature(role: MessageRole, rawText: string, imageCount: number): string {
+  const norm = rawText.replace(/\s+/g, ' ').trim();
+  const head = norm.slice(0, 120);
+  const tail = norm.length > 120 ? norm.slice(-80) : '';
+  return `${role}|${norm.length}|${imageCount}|${head}|${tail}`;
+}
+
 export async function extractConversationFromDocument(
   doc: Document,
   urlString: string,
   options: DomExtractionOptions = {},
 ): Promise<Conversation> {
-  const scrollContainer = findConversationScrollContainer(doc);
+  const initialExtraction = extractTurnsFromDom(doc);
+  const anchorEl = initialExtraction.turns[0]?.element;
+  const scrollContainers = findConversationScrollContainers(doc, anchorEl);
+  const primaryScroll = scrollContainers[0] ?? findConversationScrollContainer(doc, anchorEl);
 
-  if (options.autoScrollToLoad && scrollContainer) {
-    const maxSteps = options.maxScrollSteps ?? 30;
-    const delayMs = options.scrollDelayMs ?? 350;
-    let prevCount = extractTurnsFromDom(doc).turns.length;
-    let prevScrollHeight = scrollContainer.scrollHeight;
-    let stableRounds = 0;
+  const accumulated: AccumulatedTurnRecord[] = [];
+  const keyByElement = new WeakMap<Element, string>();
+  const recordByKey = new Map<string, AccumulatedTurnRecord>();
+  const allWarnings = new Set<string>(initialExtraction.warnings);
+  let latestStrategy = initialExtraction.strategy;
+  let latestHeuristic = initialExtraction.isHeuristicFallback;
+  let nextSeq = 0;
 
-    for (let step = 0; step < maxSteps; step++) {
-      scrollContainer.scrollTop = 0;
-      await new Promise((r) => setTimeout(r, delayMs));
-      const nextCount = extractTurnsFromDom(doc).turns.length;
-      const nextScrollHeight = scrollContainer.scrollHeight;
-      if (nextCount > prevCount || nextScrollHeight > prevScrollHeight) {
-        prevCount = nextCount;
-        prevScrollHeight = nextScrollHeight;
-        stableRounds = 0;
-      } else {
-        stableRounds++;
-        if (stableRounds >= 3) {
+  const findExistingKeyForTurn = (
+    turn: AdapterTurnElement,
+    bodyTextSig: string,
+  ): string | undefined => {
+    const byEl = keyByElement.get(turn.element);
+    if (byEl && recordByKey.has(byEl)) return byEl;
+
+    if (turn.messageId) {
+      const existing = accumulated.find(
+        (rec) => rec.messageId === turn.messageId && !doc.contains(rec.element),
+      );
+      if (existing) return existing.key;
+    }
+
+    if (turn.turnIndex !== undefined) {
+      const existing = accumulated.find(
+        (rec) =>
+          rec.turnIndex === turn.turnIndex &&
+          rec.role === turn.role &&
+          !doc.contains(rec.element),
+      );
+      if (existing) return existing.key;
+    }
+
+    const sigMatch = accumulated.find(
+      (rec) => rec.textSignature === bodyTextSig && !doc.contains(rec.element),
+    );
+    return sigMatch?.key;
+  };
+
+  const collectDomSnapshot = (): number => {
+    const snap = extractTurnsFromDom(doc);
+    for (const w of snap.warnings) allWarnings.add(w);
+    if (snap.turns.length > 0) {
+      latestStrategy = snap.strategy;
+      latestHeuristic = snap.isHeuristicFallback;
+    }
+
+    const snapKeys: string[] = [];
+
+    for (let i = 0; i < snap.turns.length; i++) {
+      const turn = snap.turns[i]!;
+      const sourceLen = (turn.element.textContent?.length ?? 0) + turn.element.querySelectorAll('img').length * 100;
+      const existingElKey = keyByElement.get(turn.element);
+      if (existingElKey) {
+        const existingRec = recordByKey.get(existingElKey);
+        if (existingRec && existingRec.sourceLength === sourceLen) {
+          snapKeys.push(existingElKey);
+          continue;
+        }
+      }
+
+      const { blocks, citations, images } = extractDomMessageBody(turn.element, urlString);
+      const plain = blocksToPlainText(blocks);
+      const textSig = buildContentSignature(turn.role, plain, images.length);
+      const matchedKey = existingElKey ?? findExistingKeyForTurn(turn, textSig);
+
+      if (matchedKey && recordByKey.has(matchedKey)) {
+        const rec = recordByKey.get(matchedKey)!;
+        rec.element = turn.element;
+        rec.sourceLength = sourceLen;
+        rec.textSignature = textSig;
+        rec.blocks = blocks;
+        rec.citations = citations;
+        rec.images = images;
+        rec.timestamp = rec.timestamp ?? turn.timestamp;
+        rec.modelSlug = rec.modelSlug ?? turn.modelSlug;
+        keyByElement.set(turn.element, matchedKey);
+        snapKeys.push(matchedKey);
+        continue;
+      }
+
+      const newKey = `dom_snap_${++nextSeq}`;
+      const newRec: AccumulatedTurnRecord = {
+        key: newKey,
+        element: turn.element,
+        turnIndex: turn.turnIndex,
+        messageId: turn.messageId,
+        role: turn.role,
+        authorRole: turn.authorRole,
+        modelSlug: turn.modelSlug,
+        timestamp: turn.timestamp,
+        strategy: snap.strategy,
+        isHeuristicFallback: snap.isHeuristicFallback,
+        textSignature: textSig,
+        sourceLength: sourceLen,
+        blocks,
+        citations,
+        images,
+        discoveryOrder: nextSeq,
+      };
+      keyByElement.set(turn.element, newKey);
+      recordByKey.set(newKey, newRec);
+      snapKeys.push(newKey);
+
+      // Anchor insertion relative to already-known neighbors in the same snapshot
+      let inserted = false;
+      for (let afterIdx = i - 1; afterIdx >= 0; afterIdx--) {
+        const prevKey = snapKeys[afterIdx];
+        if (!prevKey) continue;
+        const accIdx = accumulated.findIndex((r) => r.key === prevKey);
+        if (accIdx >= 0) {
+          accumulated.splice(accIdx + 1, 0, newRec);
+          inserted = true;
           break;
         }
       }
+      if (!inserted) {
+        // Check if any subsequent snapshot turn already exists in accumulated
+        const remainingKeys = snap.turns
+          .slice(i + 1)
+          .map((t) => keyByElement.get(t.element))
+          .filter((k): k is string => Boolean(k));
+        let earliestNextPos = -1;
+        for (const rk of remainingKeys) {
+          const pos = accumulated.findIndex((r) => r.key === rk);
+          if (pos >= 0 && (earliestNextPos === -1 || pos < earliestNextPos)) {
+            earliestNextPos = pos;
+          }
+        }
+        if (earliestNextPos >= 0) {
+          accumulated.splice(earliestNextPos, 0, newRec);
+        } else {
+          accumulated.push(newRec);
+        }
+      }
+    }
+
+    return snap.turns.length;
+  };
+
+  collectDomSnapshot();
+
+  let didAutoScroll = false;
+  let hitScrollLimit = false;
+
+  if (options.autoScrollToLoad && primaryScroll && primaryScroll.scrollHeight > primaryScroll.clientHeight + 20) {
+    didAutoScroll = true;
+    const maxSteps = options.maxScrollSteps ?? 80;
+    const delayMs = options.scrollDelayMs ?? 250;
+    const originalScrollTop = primaryScroll.scrollTop;
+    let stepsUsed = 0;
+
+    const triggerScrollAndSettle = async (targetTop: number) => {
+      primaryScroll.scrollTop = targetTop;
+      try {
+        primaryScroll.dispatchEvent(new Event('scroll', { bubbles: true }));
+      } catch {
+        // Ignore if mocked environment forbids Event
+      }
+      if (delayMs > 0) {
+        await new Promise((r) => setTimeout(r, delayMs));
+      }
+      collectDomSnapshot();
+    };
+
+    // Phase 1: Walk upward toward 0 so older lazy-loaded history renders
+    if (primaryScroll.scrollTop > 0) {
+      let stableTopRounds = 0;
+      let prevAccumulatedCount = accumulated.length;
+      let prevHeight = primaryScroll.scrollHeight;
+      while (stepsUsed < maxSteps) {
+        const viewport = primaryScroll.clientHeight > 100 ? primaryScroll.clientHeight : 800;
+        const stepUp = Math.max(300, Math.floor(viewport * 0.8));
+        const nextTop = primaryScroll.scrollTop > stepUp ? primaryScroll.scrollTop - stepUp : 0;
+        stepsUsed++;
+        await triggerScrollAndSettle(nextTop);
+
+        const grew =
+          accumulated.length > prevAccumulatedCount || primaryScroll.scrollHeight > prevHeight;
+        if (grew) {
+          prevAccumulatedCount = accumulated.length;
+          prevHeight = primaryScroll.scrollHeight;
+          stableTopRounds = 0;
+        } else if (primaryScroll.scrollTop <= 0) {
+          stableTopRounds++;
+          if (stableTopRounds >= 2) break;
+        }
+      }
+    }
+
+    // Phase 2: Sweep top-to-bottom across the full scrollHeight so virtualized middle/lower turns mount cleanly
+    const viewport = primaryScroll.clientHeight > 100 ? primaryScroll.clientHeight : 800;
+    const stepDown = Math.max(240, Math.floor(viewport * 0.7));
+    let pos = 0;
+    while (stepsUsed < maxSteps) {
+      const maxTop = Math.max(0, primaryScroll.scrollHeight - primaryScroll.clientHeight);
+      if (pos > maxTop) break;
+      stepsUsed++;
+      await triggerScrollAndSettle(Math.min(pos, maxTop));
+      if (pos >= maxTop) break;
+      pos += stepDown;
+    }
+
+    if (stepsUsed >= maxSteps && pos < Math.max(0, primaryScroll.scrollHeight - primaryScroll.clientHeight)) {
+      hitScrollLimit = true;
+    }
+
+    // Restore original scroll position silently
+    try {
+      primaryScroll.scrollTop = originalScrollTop;
+    } catch {
+      // Ignore read-only scrollTop mocks
     }
   }
 
-  const { turns, strategy, isHeuristicFallback, warnings: extractWarnings } = extractTurnsFromDom(doc);
+  // If all collected turns have numeric turnIndex, enforce strict ascending turn order
+  const allHaveTurnIndex =
+    accumulated.length > 0 && accumulated.every((rec) => typeof rec.turnIndex === 'number');
+  if (allHaveTurnIndex) {
+    accumulated.sort(
+      (a, b) => a.turnIndex! - b.turnIndex! || a.discoveryOrder - b.discoveryOrder,
+    );
+  }
+
   const { completeness, warnings: compWarnings, missingEstimate } = detectDomCompleteness(
     doc,
-    turns,
-    scrollContainer,
-    isHeuristicFallback,
+    accumulated,
+    primaryScroll,
+    latestHeuristic,
+    { didAutoScroll, hitScrollLimit },
   );
 
   const assets: Asset[] = [];
   const assetBySrc = new Map<string, Asset>();
   const messages: Message[] = [];
 
-  for (let i = 0; i < turns.length; i++) {
-    const turn = turns[i]!;
-    const { blocks, citations, images } = extractDomMessageBody(turn.element, urlString);
+  for (let i = 0; i < accumulated.length; i++) {
+    const turn = accumulated[i]!;
     const msgAttachments: string[] = [];
 
-    for (const img of images) {
+    for (const img of turn.images) {
       let asset = assetBySrc.get(img.src);
       if (!asset) {
         const assetId = makeId('dom_img');
@@ -966,7 +1334,7 @@ export async function extractConversationFromDocument(
       msgAttachments.push(asset.id);
     }
 
-    attachAssetIdsToBlocks(blocks, assetBySrc);
+    attachAssetIdsToBlocks(turn.blocks, assetBySrc);
 
     const msgId = turn.messageId ?? `dom_msg_${i + 1}`;
     messages.push({
@@ -976,13 +1344,13 @@ export async function extractConversationFromDocument(
       authorRole: turn.authorRole,
       modelSlug: turn.modelSlug,
       timestamp: turn.timestamp,
-      blocks,
-      rawText: blocksToPlainText(blocks),
-      citations,
+      blocks: turn.blocks,
+      rawText: blocksToPlainText(turn.blocks),
+      citations: turn.citations,
       attachments: Array.from(new Set(msgAttachments)),
       orderIndex: i,
       metadata: {
-        extractedStrategy: strategy,
+        extractedStrategy: turn.strategy || latestStrategy,
         ...(turn.turnIndex !== undefined ? { domTurnIndex: turn.turnIndex } : {}),
       },
     });
@@ -1011,7 +1379,7 @@ export async function extractConversationFromDocument(
     updatedAt: new Date().toISOString(),
     sourceMetadata: {
       url: urlString,
-      domAdapterStrategy: strategy,
+      domAdapterStrategy: latestStrategy,
     },
     activeBranchId: messages.length > 0 ? 'branch_1' : undefined,
     messages,
@@ -1035,7 +1403,7 @@ export async function extractConversationFromDocument(
       sourceMessageCount: messages.length + missingEstimate,
       extractedMessageCount: messages.length,
       missingMessageCount: missingEstimate,
-      warnings: Array.from(new Set([...extractWarnings, ...compWarnings])),
+      warnings: Array.from(new Set([...allWarnings, ...compWarnings])),
       adapterVersion: DOM_ADAPTER_VERSION,
     },
   };
