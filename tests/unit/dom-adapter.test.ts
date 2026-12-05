@@ -549,4 +549,51 @@ describe('ChatGPT DOM Adapter', () => {
     const truncConv = await extractConversationFromDocument(truncDoc, 'https://chatgpt.com/c/showmore-trunc');
     expect(truncConv.extraction?.completeness).toBe('partial');
   });
+
+  it('never gets stuck in an infinite middle-to-end scroll loop when page scroll anchoring rebounds scrollTop', async () => {
+    const reboundHtml = `
+      <html><head><title>Rebound Scroll Thread | ChatGPT</title></head><body>
+        <div id="outer-scroller" class="overflow-y-auto">
+          <main id="thread-main">
+            <article data-testid="conversation-turn-1"><div data-message-author-role="user" data-message-id="rb-1"><p>Turn 1 question</p></div></article>
+            <article data-testid="conversation-turn-2"><div data-message-author-role="assistant" data-message-id="rb-2"><div class="markdown"><p>Turn 2 answer</p></div></div></article>
+            <article data-testid="conversation-turn-3"><div data-message-author-role="user" data-message-id="rb-3"><p>Turn 3 question</p></div></article>
+            <article data-testid="conversation-turn-4"><div data-message-author-role="assistant" data-message-id="rb-4"><div class="markdown"><p>Turn 4 answer</p></div></div></article>
+          </main>
+        </div>
+      </body></html>
+    `;
+    const doc = new DOMParser().parseFromString(reboundHtml, 'text/html');
+    const scroller = doc.getElementById('outer-scroller') as HTMLElement;
+
+    let currentTop = 6000;
+    let scrollWrites = 0;
+    Object.defineProperty(scroller, 'clientHeight', { value: 600, configurable: true });
+    Object.defineProperty(scroller, 'scrollHeight', { value: 8000, configurable: true });
+    Object.defineProperty(scroller, 'scrollTop', {
+      get: () => currentTop,
+      set: (val: number) => {
+        scrollWrites++;
+        // Simulate ChatGPT ResizeObserver / overflow-anchor snapping middle scroll positions back to the end
+        if (val >= 2000 && val <= 4500 && scrollWrites < 60) {
+          currentTop = 6000;
+        } else {
+          currentTop = val;
+        }
+      },
+      configurable: true,
+    });
+
+    const conv = await extractConversationFromDocument(doc, 'https://chatgpt.com/c/rebound-1', {
+      autoScrollToLoad: true,
+      maxScrollSteps: 80,
+      scrollDelayMs: 0,
+    });
+
+    expect(conv.messages.map((m) => m.id)).toEqual(['rb-1', 'rb-2', 'rb-3', 'rb-4']);
+    expect(conv.extraction?.completeness).toBe('complete');
+    // Must complete cleanly without exhausting maxScrollSteps (80) in a rebound loop
+    expect(scrollWrites).toBeLessThan(65);
+    expect(currentTop).toBe(6000);
+  });
 });

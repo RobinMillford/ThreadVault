@@ -32,6 +32,7 @@ export interface DomExtractionOptions {
   autoScrollToLoad?: boolean;
   maxScrollSteps?: number;
   scrollDelayMs?: number;
+  maxScrollDurationMs?: number;
 }
 
 interface AdapterTurnElement {
@@ -139,11 +140,14 @@ function getSafeComputedOverflowY(el: Element): string {
 
 function isScrollableElement(el: HTMLElement, doc: Document): boolean {
   if (el.scrollHeight <= el.clientHeight + 20) return false;
+  const overflowY = getSafeComputedOverflowY(el).toLowerCase();
+  if (overflowY === 'hidden' || overflowY === 'clip') {
+    return false;
+  }
   if (el === doc.documentElement || el === doc.body || el === doc.scrollingElement) {
     return true;
   }
   const cls = typeof el.className === 'string' ? el.className : '';
-  const overflowY = getSafeComputedOverflowY(el);
   return (
     el.hasAttribute('data-scroll-root') ||
     /overflow-y-(?:auto|scroll)/.test(cls) ||
@@ -187,11 +191,29 @@ function findConversationScrollContainers(doc: Document, anchorEl?: Element): HT
   addIfScrollable(doc.scrollingElement);
   addIfScrollable(doc.documentElement);
 
-  // Prefer the container that wraps turns and has the largest scrollable delta
+  // Prefer the container that wraps turns, is explicitly scrollable / actively scrolled, and has the largest delta
   ordered.sort((a, b) => {
     const aWraps = anchorEl && a.contains(anchorEl) ? 1 : 0;
     const bWraps = anchorEl && b.contains(anchorEl) ? 1 : 0;
     if (aWraps !== bWraps) return bWraps - aWraps;
+
+    const isExplicitScroller = (el: HTMLElement): number => {
+      const ov = getSafeComputedOverflowY(el);
+      const cls = typeof el.className === 'string' ? el.className : '';
+      return el.hasAttribute('data-scroll-root') ||
+        /^(?:auto|scroll|overlay)$/i.test(ov) ||
+        /overflow-y-(?:auto|scroll)/.test(cls)
+        ? 1
+        : 0;
+    };
+    const bExp = isExplicitScroller(b);
+    const aExp = isExplicitScroller(a);
+    if (aExp !== bExp) return bExp - aExp;
+
+    const aScrolled = a.scrollTop > 0 ? 1 : 0;
+    const bScrolled = b.scrollTop > 0 ? 1 : 0;
+    if (aScrolled !== bScrolled) return bScrolled - aScrolled;
+
     return b.scrollHeight - b.clientHeight - (a.scrollHeight - a.clientHeight);
   });
 
@@ -1453,15 +1475,35 @@ export async function extractConversationFromDocument(
 
   if (options.autoScrollToLoad && primaryScroll && primaryScroll.scrollHeight > primaryScroll.clientHeight + 20) {
     didAutoScroll = true;
-    const maxSteps = options.maxScrollSteps ?? 80;
+    const maxSteps = Math.max(1, options.maxScrollSteps ?? 80);
     const delayMs = options.scrollDelayMs ?? 250;
+    const maxDurationMs = options.maxScrollDurationMs ?? 20_000;
+    const startTime = Date.now();
     const originalScrollTop = primaryScroll.scrollTop;
+    const prevOverflowAnchor = primaryScroll.style.overflowAnchor;
+    const prevScrollBehavior = primaryScroll.style.scrollBehavior;
+    const docEl = doc.documentElement;
+    const prevDocScrollBehavior = docEl?.style.scrollBehavior ?? '';
     let stepsUsed = 0;
+    let pos = 0;
+
+    const hasTimedOut = () => Date.now() - startTime >= maxDurationMs;
 
     const triggerScrollAndSettle = async (targetTop: number) => {
-      primaryScroll.scrollTop = targetTop;
       try {
-        primaryScroll.dispatchEvent(new Event('scroll', { bubbles: true }));
+        if (typeof primaryScroll.scrollTo === 'function') {
+          primaryScroll.scrollTo({ top: targetTop, behavior: 'auto' });
+        }
+      } catch {
+        // Ignore if mocked environment omits or rejects scrollTo
+      }
+      try {
+        primaryScroll.scrollTop = targetTop;
+      } catch {
+        // Ignore read-only scrollTop mocks
+      }
+      try {
+        primaryScroll.dispatchEvent(new Event('scroll'));
       } catch {
         // Ignore if mocked environment forbids Event
       }
@@ -1471,53 +1513,110 @@ export async function extractConversationFromDocument(
       collectDomSnapshot();
     };
 
-    // Phase 1: Walk upward toward 0 so older lazy-loaded history renders
-    if (primaryScroll.scrollTop > 0) {
-      let stableTopRounds = 0;
-      let prevAccumulatedCount = accumulated.length;
-      let prevHeight = primaryScroll.scrollHeight;
-      while (stepsUsed < maxSteps) {
-        const viewport = primaryScroll.clientHeight > 100 ? primaryScroll.clientHeight : 800;
-        const stepUp = Math.max(300, Math.floor(viewport * 0.8));
-        const nextTop = primaryScroll.scrollTop > stepUp ? primaryScroll.scrollTop - stepUp : 0;
-        stepsUsed++;
-        await triggerScrollAndSettle(nextTop);
+    try {
+      // Prevent CSS scroll-anchoring or smooth scrolling from fighting programmatic sweep offsets
+      try {
+        primaryScroll.style.overflowAnchor = 'none';
+        primaryScroll.style.scrollBehavior = 'auto';
+        if (docEl) docEl.style.scrollBehavior = 'auto';
+      } catch {
+        // Ignore style errors in restricted/mocked environments
+      }
 
-        const grew =
-          accumulated.length > prevAccumulatedCount || primaryScroll.scrollHeight > prevHeight;
-        if (grew) {
-          prevAccumulatedCount = accumulated.length;
-          prevHeight = primaryScroll.scrollHeight;
-          stableTopRounds = 0;
-        } else if (primaryScroll.scrollTop <= 0) {
-          stableTopRounds++;
-          if (stableTopRounds >= 2) break;
+      // Phase 1: Walk monotonically upward toward 0 using a local cursor so ChatGPT scroll-rebounds
+      // back to the end can never restart the loop or pin us in the middle.
+      if (originalScrollTop > 0) {
+        const phase1MaxSteps = Math.max(1, Math.floor(maxSteps * 0.45));
+        const viewport = primaryScroll.clientHeight > 100 ? primaryScroll.clientHeight : 800;
+        const baseStepUp = Math.max(300, Math.floor(viewport * 0.85));
+        const scaledStepUp =
+          phase1MaxSteps >= 8
+            ? Math.max(baseStepUp, Math.ceil(originalScrollTop / Math.max(1, phase1MaxSteps - 4)))
+            : baseStepUp;
+
+        let cursorTop = originalScrollTop;
+        let zeroRounds = 0;
+        let noProgressAtNonZero = 0;
+        let prevObservedTop = originalScrollTop;
+        let prevAccumulatedCount = accumulated.length;
+        let prevHeight = primaryScroll.scrollHeight;
+
+        while (stepsUsed < phase1MaxSteps && !hasTimedOut()) {
+          cursorTop = cursorTop > scaledStepUp ? cursorTop - scaledStepUp : 0;
+          stepsUsed++;
+          await triggerScrollAndSettle(cursorTop);
+
+          const countGrew = accumulated.length > prevAccumulatedCount;
+          const heightGrew = primaryScroll.scrollHeight > prevHeight;
+          const grew = countGrew || heightGrew;
+
+          if (grew) {
+            prevAccumulatedCount = accumulated.length;
+            prevHeight = primaryScroll.scrollHeight;
+          }
+
+          if (cursorTop <= 0) {
+            zeroRounds = countGrew ? 0 : zeroRounds + 1;
+            if (zeroRounds >= 2) break;
+          } else {
+            if (!grew && Math.abs(primaryScroll.scrollTop - prevObservedTop) < 5 && primaryScroll.scrollTop > cursorTop + scaledStepUp) {
+              noProgressAtNonZero++;
+              if (noProgressAtNonZero >= 4) break;
+            } else {
+              noProgressAtNonZero = 0;
+            }
+            prevObservedTop = primaryScroll.scrollTop;
+          }
         }
       }
-    }
 
-    // Phase 2: Sweep top-to-bottom across the full scrollHeight so virtualized middle/lower turns mount cleanly
-    const viewport = primaryScroll.clientHeight > 100 ? primaryScroll.clientHeight : 800;
-    const stepDown = Math.max(240, Math.floor(viewport * 0.7));
-    let pos = 0;
-    while (stepsUsed < maxSteps) {
-      const maxTop = Math.max(0, primaryScroll.scrollHeight - primaryScroll.clientHeight);
-      if (pos > maxTop) break;
-      stepsUsed++;
-      await triggerScrollAndSettle(Math.min(pos, maxTop));
-      if (pos >= maxTop) break;
-      pos += stepDown;
-    }
+      // Phase 2: Sweep strictly top-to-bottom across scrollHeight so virtualized middle/lower turns mount cleanly
+      const viewport = primaryScroll.clientHeight > 100 ? primaryScroll.clientHeight : 800;
+      const baseStepDown = Math.max(240, Math.floor(viewport * 0.75));
+      const remainingSteps = Math.max(1, maxSteps - stepsUsed - 1);
+      const initialMaxTop = Math.max(0, primaryScroll.scrollHeight - primaryScroll.clientHeight);
+      const stepDown =
+        maxSteps >= 16
+          ? Math.max(baseStepDown, Math.ceil(initialMaxTop / remainingSteps))
+          : baseStepDown;
 
-    if (stepsUsed >= maxSteps && pos < Math.max(0, primaryScroll.scrollHeight - primaryScroll.clientHeight)) {
-      hitScrollLimit = true;
-    }
+      let stuckZeroCount = 0;
+      let prevAccPhase2 = accumulated.length;
+      while (stepsUsed < maxSteps && !hasTimedOut()) {
+        const maxTop = Math.max(0, primaryScroll.scrollHeight - primaryScroll.clientHeight);
+        if (pos > maxTop) break;
+        stepsUsed++;
+        await triggerScrollAndSettle(Math.min(pos, maxTop));
+        if (pos >= maxTop) break;
 
-    // Restore original scroll position silently
-    try {
-      primaryScroll.scrollTop = originalScrollTop;
-    } catch {
-      // Ignore read-only scrollTop mocks
+        if (pos > 0 && primaryScroll.scrollTop <= 5 && accumulated.length === prevAccPhase2) {
+          stuckZeroCount++;
+          if (stuckZeroCount >= 4) break;
+        } else {
+          stuckZeroCount = 0;
+        }
+        prevAccPhase2 = accumulated.length;
+        pos += stepDown;
+      }
+
+      const finalMaxTop = Math.max(0, primaryScroll.scrollHeight - primaryScroll.clientHeight);
+      if ((stepsUsed >= maxSteps || hasTimedOut()) && pos < finalMaxTop) {
+        hitScrollLimit = true;
+      }
+    } finally {
+      // Restore inline scroll styling and original scroll position silently
+      try {
+        primaryScroll.style.overflowAnchor = prevOverflowAnchor;
+        primaryScroll.style.scrollBehavior = prevScrollBehavior;
+        if (docEl) docEl.style.scrollBehavior = prevDocScrollBehavior;
+      } catch {
+        // Ignore style restore errors
+      }
+      try {
+        primaryScroll.scrollTop = originalScrollTop;
+      } catch {
+        // Ignore read-only scrollTop mocks
+      }
     }
   }
 
