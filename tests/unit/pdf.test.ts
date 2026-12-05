@@ -366,4 +366,77 @@ describe('Typst PDF Engine & Chunked Assembler', () => {
     expect(allText).toContain('Prothomalo');
     expect(allText).not.toContain('☑');
   });
+
+  it('clamps oversized conversation titles on cover Page 1 so TOC stays on Page 1 alongside math blocks', async () => {
+    const hugeTitle = Array.from({ length: 100 }, (_, i) => `overflowtoken${i}`).join(' ');
+    const baseConv = parseOfficialChatGptExport(SAMPLE_CHATGPT_JSON)[0]!;
+    const conv = {
+      ...baseConv,
+      id: 'oversized-cover-title',
+      title: hugeTitle,
+      activeBranchId: undefined,
+      branches: [],
+      messages: [
+        {
+          id: 'm1',
+          orderIndex: 0,
+          role: 'user' as const,
+          authorRole: 'user',
+          blocks: [
+            {
+              type: 'paragraph' as const,
+              inlines: [
+                { type: 'text' as const, text: 'The pipe is ' },
+                { type: 'text' as const, text: 'frozen', bold: true },
+              ],
+            },
+          ],
+          citations: [],
+          attachments: [],
+          metadata: {},
+        },
+        {
+          id: 'm2',
+          orderIndex: 1,
+          role: 'assistant' as const,
+          authorRole: 'assistant',
+          blocks: [
+            {
+              type: 'paragraph' as const,
+              inlines: [
+                { type: 'text' as const, text: 'Inline ' },
+                { type: 'math' as const, latex: 'N_c K_1', display: false },
+              ],
+            },
+            {
+              type: 'math' as const,
+              latex: 'f_{\\max}(e) = \\frac{c_{\\min}}{d_{\\max}}',
+              display: true,
+            },
+          ],
+          citations: [],
+          attachments: [],
+          metadata: {},
+        },
+      ],
+    };
+
+    const res = await exportToPdf({
+      jobId: 'cover-clamp-test',
+      conversation: conv,
+      settings: DEFAULT_EXPORT_SETTINGS,
+      engine: sharedEngine,
+    });
+
+    const loadingTask = pdfjsLib.getDocument({ data: new Uint8Array(res.pdfBytes), verbosity: 0 });
+    const pdf = await loadingTask.promise;
+    const page1 = await pdf.getPage(1);
+    const page1Tc = await page1.getTextContent();
+    const page1Text = page1Tc.items.map((it) => ('str' in it ? it.str : '')).join(' ');
+    await loadingTask.destroy();
+
+    expect(page1Text).toContain('THREADVAULT CONVERSATION ARCHIVE');
+    expect(page1Text).toContain('Table of Contents');
+    expect(page1Text).not.toContain('overflowtoken99');
+  });
 });

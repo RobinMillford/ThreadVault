@@ -41,7 +41,7 @@ export function sanitizeHtmlString(dirtyHtml: string): string {
   const purifier = getPurifier();
   if (purifier && typeof purifier.sanitize === 'function') {
     return purifier.sanitize(dirtyHtml, {
-      USE_PROFILES: { html: true },
+      USE_PROFILES: { html: true, mathMl: true },
       FORBID_TAGS: [
         'script',
         'style',
@@ -191,8 +191,14 @@ function collectInlinesFromDom(
     }
     return [{ type: 'image', src, ...(el.getAttribute('alt') ? { alt: el.getAttribute('alt')! } : {}) }];
   }
-  if (tag === 'span' && el.classList.contains('katex')) {
-    const tex = el.querySelector('annotation[encoding="application/x-tex"]')?.textContent?.trim();
+  if (el.classList.contains('katex-html')) {
+    return [];
+  }
+  if (el.classList.contains('tv-katex-inline') || el.classList.contains('katex')) {
+    const tex =
+      el.getAttribute('data-tv-latex')?.trim() ??
+      el.querySelector('annotation[encoding="application/x-tex"]')?.textContent?.trim() ??
+      el.querySelector('annotation')?.textContent?.trim();
     if (tex) return [{ type: 'math', latex: tex }];
   }
 
@@ -234,12 +240,17 @@ export function parseElementChildrenToBlocks(container: Element): ContentBlock[]
     const el = child as HTMLElement;
     const tag = el.tagName.toLowerCase();
 
-    if (tag === 'script' || tag === 'style' || tag === 'noscript') continue;
+    if (tag === 'script' || tag === 'style' || tag === 'noscript' || el.classList.contains('katex-html')) {
+      continue;
+    }
 
-    // KaTeX display math block
-    if (el.classList.contains('katex-display')) {
+    // KaTeX display math block (either normalized placeholder or raw KaTeX)
+    if (el.classList.contains('tv-katex-display') || el.classList.contains('katex-display')) {
       flushInlines();
-      const tex = el.querySelector('annotation[encoding="application/x-tex"]')?.textContent?.trim();
+      const tex =
+        el.getAttribute('data-tv-latex')?.trim() ??
+        el.querySelector('annotation[encoding="application/x-tex"]')?.textContent?.trim() ??
+        el.querySelector('annotation')?.textContent?.trim();
       if (tex) {
         blocks.push({ type: 'math', latex: tex, display: true });
         continue;

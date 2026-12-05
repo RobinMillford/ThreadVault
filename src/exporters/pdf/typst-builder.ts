@@ -478,6 +478,17 @@ export function renderMessageToTypst(options: {
   return `${headingLine}${headerLine}#tv_msg_body([\n${bodyParts.join('\n')}\n], "${borderHex}")\n`;
 }
 
+function clampCoverTitle(raw: string, maxLen = 90): string {
+  const cleaned = cleanTitleOrHeadingText(raw).replace(/\s+/g, ' ').trim();
+  if (!cleaned) return 'Conversation Archive';
+  if (cleaned.length <= maxLen) return cleaned;
+  const sliceLen = Math.max(16, maxLen - 1);
+  const sliced = cleaned.slice(0, sliceLen);
+  const lastSpace = sliced.lastIndexOf(' ');
+  const cut = lastSpace >= Math.floor(sliceLen * 0.5) ? sliced.slice(0, lastSpace) : sliced;
+  return `${cut.replace(/[,;\s:\-–—]+$/u, '')}…`;
+}
+
 export function buildCoverAndTocTypst(options: {
   conversation: Conversation;
   messageCount: number;
@@ -487,8 +498,9 @@ export function buildCoverAndTocTypst(options: {
 }): string {
   const { conversation, messageCount, settings, tocEntries, totalPagesOverride } = options;
   const theme = PDF_TEMPLATE_THEMES[settings.template];
+  const coverTitle = clampCoverTitle(conversation.title, 90);
   const preamble = buildTypstPreamble({
-    title: conversation.title,
+    title: coverTitle,
     platform: conversation.platform,
     createdAt: conversation.createdAt,
     messageCount,
@@ -506,7 +518,7 @@ export function buildCoverAndTocTypst(options: {
 )[
   #text(size: 8.5pt, fill: rgb("${theme.accentHex}"), weight: "bold")[THREADVAULT CONVERSATION ARCHIVE]
   #v(4pt)
-  #text(size: 18pt, weight: "bold")[${typstLiteral(cleanTitleOrHeadingText(conversation.title) || conversation.title)}]
+  #text(size: 16pt, weight: "bold")[${typstLiteral(coverTitle)}]
   #v(6pt)
   #set text(size: 9pt, fill: rgb("#475569"))
   Platform: ${typstLiteral(conversation.platform)} #h(10pt) | #h(10pt)

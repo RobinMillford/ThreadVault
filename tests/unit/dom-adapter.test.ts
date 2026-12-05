@@ -370,4 +370,183 @@ describe('ChatGPT DOM Adapter', () => {
     expect(partialConv.extraction?.completeness).toBe('partial');
     expect(partialConv.extraction?.warnings.some((w) => /step limit/i.test(w))).toBe(true);
   });
+
+  it('deduplicates nested or repeated assistant turns without dropping distinct short user turns', async () => {
+    const longAnswer =
+      'Here is a detailed thermodynamic derivation covering heat conduction, boundary resistance, and freezing behavior in pipes over extended exposure.';
+    const dupHtml = `
+      <html>
+        <head><title>Pipe Heat Transfer | ChatGPT</title></head>
+        <body>
+          <main id="dup-main">
+            <div data-testid="conversation-turn-1" data-message-author-role="user" data-message-id="u1">
+              <div class="whitespace-pre-wrap">Yes</div>
+            </div>
+            <div data-testid="conversation-turn-2" data-message-author-role="assistant" data-message-id="a1">
+              <div class="markdown"><p>Initial answer explaining the setup.</p></div>
+            </div>
+            <div data-testid="conversation-turn-3" data-message-author-role="user" data-message-id="u2">
+              <div class="whitespace-pre-wrap">Yes</div>
+            </div>
+            <article data-testid="conversation-turn-4">
+              <div data-message-author-role="assistant">
+                <div data-message-author-role="assistant">
+                  <div class="markdown"><p>${longAnswer}</p></div>
+                </div>
+              </div>
+            </article>
+            <article data-testid="conversation-turn-4-duplicate">
+              <div data-message-author-role="assistant">
+                <div class="markdown"><p>${longAnswer}</p></div>
+              </div>
+            </article>
+          </main>
+        </body>
+      </html>
+    `;
+    const doc = new DOMParser().parseFromString(dupHtml, 'text/html');
+    const conv = await extractConversationFromDocument(doc, 'https://chatgpt.com/c/dup-test');
+
+    expect(conv.messages).toHaveLength(4);
+    expect(conv.messages.map((m) => m.role)).toEqual(['user', 'assistant', 'user', 'assistant']);
+    expect(conv.messages[0]?.rawText?.trim()).toBe('Yes');
+    expect(conv.messages[2]?.rawText?.trim()).toBe('Yes');
+    expect(conv.messages[3]?.rawText).toContain('detailed thermodynamic derivation');
+  });
+
+  it('extracts KaTeX annotations instead of garbled katex-html and parses Markdown in user messages', async () => {
+    const mathUserHtml = `
+      <html>
+        <head><title>Math &amp; Formatting - ChatGPT</title></head>
+        <body>
+          <main>
+            <article data-testid="conversation-turn-1">
+              <div data-message-author-role="user" data-message-id="um-1">
+                <div class="whitespace-pre-wrap">The pipe is **frozen** at *minus* 10 degrees:\n- Check \`sensor_a\`<script>window.__xss=1</script></div>
+              </div>
+            </article>
+            <article data-testid="conversation-turn-2">
+              <div data-message-author-role="assistant" data-message-id="am-1">
+                <div class="markdown">
+                  <p>We compute <span class="katex"><span class="katex-mathml"><math><semantics><mrow></mrow><annotation encoding="application/x-tex">N_c K_1</annotation></semantics></math></span><span class="katex-html" aria-hidden="true">NcK1</span></span> first.</p>
+                  <span class="katex-display"><span class="katex"><span class="katex-mathml"><math><semantics><mrow></mrow><annotation encoding="application/x-tex">f_{\\max}(e) = \\frac{c_{\\min}}{d_{\\max}}</annotation></semantics></math></span><span class="katex-html" aria-hidden="true">fe,fcminfdmax</span></span></span>
+                </div>
+              </div>
+            </article>
+          </main>
+        </body>
+      </html>
+    `;
+    const doc = new DOMParser().parseFromString(mathUserHtml, 'text/html');
+    const conv = await extractConversationFromDocument(doc, 'https://chatgpt.com/c/katex-1');
+
+    expect(conv.title).toBe('Math & Formatting');
+    expect(conv.messages).toHaveLength(2);
+
+    // User markdown formatting parsed and script stripped
+    const userBlocks = conv.messages[0]?.blocks ?? [];
+    expect(conv.messages[0]?.rawText).not.toContain('__xss');
+    expect(conv.messages[0]?.rawText).not.toContain('**frozen**');
+    const userPara = userBlocks.find((b) => b.type === 'paragraph');
+    expect(userPara?.type === 'paragraph' && userPara.inlines.some((n) => n.type === 'text' && n.text === 'frozen' && n.bold)).toBe(true);
+    expect(userPara?.type === 'paragraph' && userPara.inlines.some((n) => n.type === 'text' && n.text === 'minus' && n.italic)).toBe(true);
+    expect(userBlocks.some((b) => b.type === 'list')).toBe(true);
+
+    // Assistant KaTeX extracted cleanly without garbled .katex-html spans
+    const assistantBlocks = conv.messages[1]?.blocks ?? [];
+    const inlinePara = assistantBlocks.find((b) => b.type === 'paragraph');
+    expect(
+      inlinePara?.type === 'paragraph' &&
+        inlinePara.inlines.some((n) => n.type === 'math' && n.latex === 'N_c K_1'),
+    ).toBe(true);
+    const displayMath = assistantBlocks.find((b) => b.type === 'math');
+    expect(displayMath?.type === 'math' && displayMath.latex).toBe(
+      'f_{\\max}(e) = \\frac{c_{\\min}}{d_{\\max}}',
+    );
+    expect(conv.messages[1]?.rawText).not.toContain('fe,fcminfdmax');
+    expect(conv.messages[1]?.rawText).not.toContain('NcK1');
+  });
+
+  it('clamps cover titles instead of using a 300-word user prompt and prefers sidebar title when doc.title is generic', async () => {
+    const longPrompt = Array.from({ length: 120 }, (_, i) => `word${i}`).join(' ');
+    const htmlNoSidebar = `
+      <html>
+        <head><title>ChatGPT</title></head>
+        <body>
+          <main>
+            <div data-testid="conversation-turn-1" data-message-author-role="user" data-message-id="lt-1">
+              <div class="whitespace-pre-wrap">${longPrompt}</div>
+            </div>
+            <div data-testid="conversation-turn-2" data-message-author-role="assistant" data-message-id="lt-2">
+              <div class="markdown"><h1>Section Inside Turn Should Not Be Cover Title</h1><p>Reply</p></div>
+            </div>
+          </main>
+        </body>
+      </html>
+    `;
+    const doc1 = new DOMParser().parseFromString(htmlNoSidebar, 'text/html');
+    const conv1 = await extractConversationFromDocument(doc1, 'https://chatgpt.com/c/long-title');
+    expect(conv1.title.length).toBeLessThanOrEqual(80);
+    expect(conv1.title.endsWith('…')).toBe(true);
+    expect(conv1.title).not.toContain('Section Inside Turn');
+
+    const htmlWithSidebar = `
+      <html>
+        <head><title>New chat - ChatGPT</title></head>
+        <body>
+          <nav><a href="/c/side-title" aria-current="page">Cryogenic Pipe Thermal Analysis</a></nav>
+          <main>
+            <div data-testid="conversation-turn-1" data-message-author-role="user" data-message-id="st-1">
+              <div class="whitespace-pre-wrap">${longPrompt}</div>
+            </div>
+          </main>
+        </body>
+      </html>
+    `;
+    const doc2 = new DOMParser().parseFromString(htmlWithSidebar, 'text/html');
+    const conv2 = await extractConversationFromDocument(doc2, 'https://chatgpt.com/c/side-title');
+    expect(conv2.title).toBe('Cryogenic Pipe Thermal Analysis');
+  });
+
+  it('ignores citation/source/sidebar Show more buttons while flagging real Continue generating controls', async () => {
+    const okHtml = `
+      <html>
+        <head><title>Sources Test | ChatGPT</title></head>
+        <body>
+          <nav><button>Show more</button></nav>
+          <main>
+            <div data-testid="conversation-turn-1" data-message-author-role="user" data-message-id="sm-1">
+              <div class="whitespace-pre-wrap">Tell me about citations</div>
+            </div>
+            <div data-testid="conversation-turn-2" data-message-author-role="assistant" data-message-id="sm-2">
+              <div class="markdown"><p>Here are your sources.</p></div>
+              <div data-testid="citations-drawer"><button>Show more</button></div>
+              <div class="sources-panel"><button>Load more sources</button></div>
+            </div>
+          </main>
+        </body>
+      </html>
+    `;
+    const okDoc = new DOMParser().parseFromString(okHtml, 'text/html');
+    const okConv = await extractConversationFromDocument(okDoc, 'https://chatgpt.com/c/showmore-ok');
+    expect(okConv.extraction?.completeness).toBe('complete');
+    expect(okConv.extraction?.warnings).toHaveLength(0);
+
+    const truncHtml = `
+      <html>
+        <head><title>Truncated Test | ChatGPT</title></head>
+        <body>
+          <main>
+            <div data-testid="conversation-turn-1" data-message-author-role="assistant" data-message-id="tr-1">
+              <div class="markdown"><p>Partial answer...</p></div>
+              <button>Continue generating</button>
+            </div>
+          </main>
+        </body>
+      </html>
+    `;
+    const truncDoc = new DOMParser().parseFromString(truncHtml, 'text/html');
+    const truncConv = await extractConversationFromDocument(truncDoc, 'https://chatgpt.com/c/showmore-trunc');
+    expect(truncConv.extraction?.completeness).toBe('partial');
+  });
 });

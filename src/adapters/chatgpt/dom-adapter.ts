@@ -17,7 +17,7 @@ import {
   parseElementChildrenToBlocks,
   sanitizeHtmlString,
 } from '../../core/normalization/html-parser';
-import { blocksToPlainText } from '../../core/normalization/markdown-parser';
+import { blocksToPlainText, parseMarkdownToBlocks } from '../../core/normalization/markdown-parser';
 import { makeId } from '../../utils/hash';
 import {
   isFaviconOrTinyUiImage,
@@ -37,6 +37,7 @@ export interface DomExtractionOptions {
 interface AdapterTurnElement {
   element: Element;
   turnIndex?: number;
+  testId?: string;
   messageId?: string;
   role: MessageRole;
   authorRole: string;
@@ -229,6 +230,31 @@ function overlapsExistingElements(el: Element, existing: Element[]): boolean {
   return existing.some((item) => item === el || item.contains(el) || el.contains(item));
 }
 
+function deduplicateNestedTurns(turns: AdapterTurnElement[]): AdapterTurnElement[] {
+  const uniqueElements = filterOutNestedElements(turns.map((t) => t.element));
+  const allowed = new Set<Element>(uniqueElements);
+  const seen = new Set<Element>();
+  const out: AdapterTurnElement[] = [];
+  for (const t of turns) {
+    if (!allowed.has(t.element) || seen.has(t.element)) continue;
+    seen.add(t.element);
+    out.push(t);
+  }
+  return out;
+}
+
+function finalizeTurnExtraction(result: {
+  turns: AdapterTurnElement[];
+  strategy: string;
+  isHeuristicFallback: boolean;
+  warnings: string[];
+}) {
+  return {
+    ...result,
+    turns: deduplicateNestedTurns(result.turns),
+  };
+}
+
 function extractTurnsFromDom(doc: Document): {
   turns: AdapterTurnElement[];
   strategy: string;
@@ -308,6 +334,7 @@ function extractTurnsFromDom(doc: Document): {
         turns.push({
           element: wrapper,
           turnIndex,
+          testId: testId || undefined,
           messageId: msgId,
           role,
           authorRole,
@@ -341,6 +368,7 @@ function extractTurnsFromDom(doc: Document): {
         turns.push({
           element: wrapper,
           turnIndex,
+          testId: testId || undefined,
           messageId: wrapper.getAttribute('data-message-id') ?? undefined,
           role,
           authorRole,
@@ -348,7 +376,7 @@ function extractTurnsFromDom(doc: Document): {
         });
       }
     }
-    return { turns, strategy: 'turn-articles-v3', isHeuristicFallback: false, warnings };
+    return finalizeTurnExtraction({ turns, strategy: 'turn-articles-v3', isHeuristicFallback: false, warnings });
   }
 
   // Strategy 2: Explicit role-marked / search-unit / main article message elements
@@ -366,6 +394,7 @@ function extractTurnsFromDom(doc: Document): {
       const { role, authorRole } = inferRoleFromElement(el, idx % 2 === 0 ? 'user' : 'assistant');
       return {
         element: el,
+        testId: el.getAttribute('data-testid') ?? undefined,
         messageId: el.getAttribute('data-message-id') ?? undefined,
         role,
         authorRole,
@@ -373,12 +402,12 @@ function extractTurnsFromDom(doc: Document): {
         timestamp: el.querySelector('time[datetime]')?.getAttribute('datetime') ?? undefined,
       };
     });
-    return {
+    return finalizeTurnExtraction({
       turns,
       strategy: hasSearchUnitOnly ? 'search-unit-key-v1' : 'role-attributes-v3',
       isHeuristicFallback: false,
       warnings,
-    };
+    });
   }
 
   // Strategy 3: ChatGPT search unit key selectors anywhere in document (outside <main> fallback)
@@ -394,6 +423,7 @@ function extractTurnsFromDom(doc: Document): {
       const { role, authorRole } = inferRoleFromElement(el, 'other');
       return {
         element: el,
+        testId: el.getAttribute('data-testid') ?? undefined,
         messageId: el.getAttribute('data-message-id') ?? undefined,
         role,
         authorRole,
@@ -401,7 +431,12 @@ function extractTurnsFromDom(doc: Document): {
         timestamp: el.querySelector('time[datetime]')?.getAttribute('datetime') ?? undefined,
       };
     });
-    return { turns, strategy: 'search-unit-key-v1', isHeuristicFallback: false, warnings };
+    return finalizeTurnExtraction({
+      turns,
+      strategy: 'search-unit-key-v1',
+      isHeuristicFallback: false,
+      warnings,
+    });
   }
 
   // Strategy 4: [data-message-id] blocks across main / role="main" / document
@@ -419,6 +454,7 @@ function extractTurnsFromDom(doc: Document): {
       const { role, authorRole } = inferRoleFromElement(el, fallbackRole);
       return {
         element: el,
+        testId: el.getAttribute('data-testid') ?? undefined,
         messageId: el.getAttribute('data-message-id') ?? undefined,
         role,
         authorRole,
@@ -426,7 +462,12 @@ function extractTurnsFromDom(doc: Document): {
         timestamp: el.querySelector('time[datetime]')?.getAttribute('datetime') ?? undefined,
       };
     });
-    return { turns, strategy: 'message-id-fallback-v2', isHeuristicFallback: true, warnings };
+    return finalizeTurnExtraction({
+      turns,
+      strategy: 'message-id-fallback-v2',
+      isHeuristicFallback: true,
+      warnings,
+    });
   }
 
   // Strategy 5: Generic message containers inside <main> / scroll container (excluding composer/nav)
@@ -453,12 +494,18 @@ function extractTurnsFromDom(doc: Document): {
         const { role, authorRole } = inferRoleFromElement(el, fallbackRole);
         return {
           element: el,
+          testId: el.getAttribute('data-testid') ?? undefined,
           role,
           authorRole,
           timestamp: el.querySelector('time[datetime]')?.getAttribute('datetime') ?? undefined,
         };
       });
-      return { turns, strategy: 'container-fallback-v1', isHeuristicFallback: true, warnings };
+      return finalizeTurnExtraction({
+        turns,
+        strategy: 'container-fallback-v1',
+        isHeuristicFallback: true,
+        warnings,
+      });
     }
   }
 
@@ -795,9 +842,62 @@ function attachAssetIdsToBlocks(blocks: ContentBlock[], assetBySrc: Map<string, 
   }
 }
 
+function replaceKatexWithLatexPlaceholders(root: Element): void {
+  const doc = root.ownerDocument;
+  // Replace display math blocks first so nested .katex elements are handled once cleanly
+  for (const el of Array.from(root.querySelectorAll('.katex-display'))) {
+    const ann = el.querySelector('annotation[encoding="application/x-tex"], annotation');
+    const latex = ann?.textContent?.trim();
+    if (!latex) continue;
+    const placeholder = doc.createElement('div');
+    placeholder.className = 'tv-katex-display';
+    placeholder.setAttribute('data-tv-latex', latex);
+    el.replaceWith(placeholder);
+  }
+
+  for (const el of Array.from(root.querySelectorAll('.katex'))) {
+    if (el.closest('.tv-katex-display, .katex-display')) continue;
+    const ann = el.querySelector('annotation[encoding="application/x-tex"], annotation');
+    const latex = ann?.textContent?.trim();
+    if (!latex) continue;
+    const placeholder = doc.createElement('span');
+    placeholder.className = 'tv-katex-inline';
+    placeholder.setAttribute('data-tv-latex', latex);
+    el.replaceWith(placeholder);
+  }
+
+  // Strip visual-only KaTeX HTML spans so formula tokens never leak into prose text
+  for (const katexHtml of Array.from(root.querySelectorAll('.katex-html'))) {
+    katexHtml.remove();
+  }
+}
+
+function domBodyToUserMarkdownText(body: HTMLElement): string {
+  const doc = body.ownerDocument;
+  for (const displayMath of Array.from(body.querySelectorAll('.tv-katex-display[data-tv-latex]'))) {
+    const latex = displayMath.getAttribute('data-tv-latex')?.trim() ?? '';
+    displayMath.replaceWith(doc.createTextNode(latex ? `\n$$\n${latex}\n$$\n` : ''));
+  }
+  for (const inlineMath of Array.from(body.querySelectorAll('.tv-katex-inline[data-tv-latex]'))) {
+    const latex = inlineMath.getAttribute('data-tv-latex')?.trim() ?? '';
+    inlineMath.replaceWith(doc.createTextNode(latex ? `$${latex}$` : ''));
+  }
+  for (const br of Array.from(body.querySelectorAll('br'))) {
+    br.replaceWith(doc.createTextNode('\n'));
+  }
+  for (const blockEl of Array.from(body.querySelectorAll('p, div'))) {
+    blockEl.after(doc.createTextNode('\n'));
+  }
+  return cleanExtractedProseText(body.textContent ?? '')
+    .replace(/\r\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
 function extractDomMessageBody(
   turnEl: Element,
   baseUrl: string,
+  role?: MessageRole,
 ): {
   blocks: ContentBlock[];
   citations: Citation[];
@@ -830,6 +930,7 @@ function extractDomMessageBody(
   const clone = turnEl.cloneNode(true) as Element;
 
   syncAndFilterImages(turnEl, clone, baseUrl);
+  replaceKatexWithLatexPlaceholders(clone);
   stripUiAndMapChrome(clone);
 
   const citations: Citation[] = [];
@@ -886,8 +987,25 @@ function extractDomMessageBody(
   blocks.push(...preBodyImageBlocks);
 
   for (const root of bodyRoots) {
+    const hasRichHtml = Boolean(
+      root.querySelector(
+        'pre, table, ul, ol, h1, h2, h3, h4, h5, h6, blockquote, strong, b, em, i, code, a',
+      ),
+    );
     const cleanHtml = sanitizeHtmlString(root.innerHTML);
     const parsedDoc = new DOMParser().parseFromString(cleanHtml, 'text/html');
+
+    if (role === 'user' && !hasRichHtml) {
+      const userMd = domBodyToUserMarkdownText(parsedDoc.body);
+      if (userMd && !isMapOrUiNoiseText(userMd)) {
+        const mdBlocks = parseMarkdownToBlocks(userMd);
+        if (mdBlocks.length > 0) {
+          blocks.push(...mdBlocks);
+          continue;
+        }
+      }
+    }
+
     const parsedBlocks = parseElementChildrenToBlocks(parsedDoc.body);
     if (parsedBlocks.length > 0) {
       blocks.push(...parsedBlocks);
@@ -992,7 +1110,27 @@ function detectDomCompleteness(
   }
 
   const truncatedControls = Array.from(doc.querySelectorAll('main button, [role="main"] button')).filter(
-    (btn) => /^(continue generating|show more|load more)/i.test((btn.textContent ?? '').trim()),
+    (btn) => {
+      if (
+        btn.closest(
+          'nav, aside, [role="dialog"], [data-testid*="citation"], [data-testid*="source"], [class*="citation"], [class*="source"], [class*="footnote"], [class*="place"]',
+        )
+      ) {
+        return false;
+      }
+      const label = (btn.textContent ?? '').trim();
+      if (/^(continue generating|keep generating|load earlier messages|load more messages)\b/i.test(label)) {
+        return true;
+      }
+      if (/^(show more|load more)\b/i.test(label)) {
+        return Boolean(
+          btn.closest(
+            '[data-message-author-role="assistant"] .markdown, [data-testid="assistant-message"] .markdown, [data-testid*="truncated"], [class*="truncated"]',
+          ),
+        );
+      }
+      return false;
+    },
   );
   if (truncatedControls.length > 0) {
     warnings.push(
@@ -1036,6 +1174,7 @@ interface AccumulatedTurnRecord {
   key: string;
   element: Element;
   turnIndex?: number;
+  testId?: string;
   messageId?: string;
   role: MessageRole;
   authorRole: string;
@@ -1044,6 +1183,7 @@ interface AccumulatedTurnRecord {
   strategy: string;
   isHeuristicFallback: boolean;
   textSignature: string;
+  plainLength: number;
   sourceLength: number;
   blocks: ContentBlock[];
   citations: Citation[];
@@ -1053,9 +1193,87 @@ interface AccumulatedTurnRecord {
 
 function buildContentSignature(role: MessageRole, rawText: string, imageCount: number): string {
   const norm = rawText.replace(/\s+/g, ' ').trim();
-  const head = norm.slice(0, 120);
-  const tail = norm.length > 120 ? norm.slice(-80) : '';
+  const head = norm.slice(0, 300);
+  const tail = norm.length > 300 ? norm.slice(-80) : '';
   return `${role}|${norm.length}|${imageCount}|${head}|${tail}`;
+}
+
+export function truncateTitleAtWordBoundary(raw: string, maxLen = 80): string {
+  const cleaned = cleanTitleOrHeadingText(raw).replace(/\s+/g, ' ').trim();
+  if (!cleaned) return '';
+  if (cleaned.length <= maxLen) return cleaned;
+  const sliceLen = Math.max(12, maxLen - 1);
+  const sliced = cleaned.slice(0, sliceLen);
+  const lastSpace = sliced.lastIndexOf(' ');
+  const cut = lastSpace >= Math.floor(sliceLen * 0.5) ? sliced.slice(0, lastSpace) : sliced;
+  return `${cut.replace(/[,;\s:\-–—]+$/u, '')}…`;
+}
+
+function isGenericConversationTitle(raw: string): boolean {
+  const trimmed = raw.trim();
+  return (
+    !trimmed ||
+    /^(chatgpt|new chat|untitled|untitled chat|check out this chat)$/i.test(trimmed)
+  );
+}
+
+function extractConversationTitle(
+  doc: Document,
+  convId: string,
+  messages: Message[],
+): string {
+  const rawDocTitle = (doc.title ?? '').replace(/\s*[|\-–—]\s*ChatGPT$/i, '').trim();
+  const cleanedDocTitle = cleanTitleOrHeadingText(rawDocTitle);
+  if (cleanedDocTitle && !isGenericConversationTitle(cleanedDocTitle)) {
+    return truncateTitleAtWordBoundary(cleanedDocTitle, 80);
+  }
+
+  // Prefer the active sidebar link when ChatGPT sets a generic document.title
+  const sidebarSelectors: string[] = [];
+  if (convId && !convId.startsWith('dom_conv')) {
+    sidebarSelectors.push(`nav a[href*="/c/${convId}"]`);
+  }
+  sidebarSelectors.push('nav [aria-current="page"]', 'nav a[data-active="true"]');
+  for (const selector of sidebarSelectors) {
+    for (const el of Array.from(doc.querySelectorAll(selector))) {
+      const candidate = cleanTitleOrHeadingText(el.textContent ?? '');
+      if (candidate && !isGenericConversationTitle(candidate)) {
+        return truncateTitleAtWordBoundary(candidate, 80);
+      }
+    }
+  }
+
+  // Fallback to a page-level header <h1> outside conversation turns
+  for (const h1 of Array.from(doc.querySelectorAll('h1'))) {
+    if (
+      h1.closest(
+        '[data-testid^="conversation-turn-"], [data-message-author-role], [data-message-id], article',
+      )
+    ) {
+      continue;
+    }
+    const candidate = cleanTitleOrHeadingText(h1.textContent ?? '');
+    if (candidate && !isGenericConversationTitle(candidate)) {
+      return truncateTitleAtWordBoundary(candidate, 80);
+    }
+  }
+
+  // Final fallback: concise truncated first user prompt (never dump a 300-word prompt as cover title)
+  const firstUser = messages.find((m) => m.role === 'user') ?? messages[0];
+  if (firstUser) {
+    const firstLine = (firstUser.rawText ?? blocksToPlainText(firstUser.blocks))
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .find(Boolean);
+    if (firstLine) {
+      const truncated = truncateTitleAtWordBoundary(firstLine, 80);
+      if (truncated && !isGenericConversationTitle(truncated)) {
+        return truncated;
+      }
+    }
+  }
+
+  return 'ChatGPT Conversation';
 }
 
 export async function extractConversationFromDocument(
@@ -1079,30 +1297,38 @@ export async function extractConversationFromDocument(
   const findExistingKeyForTurn = (
     turn: AdapterTurnElement,
     bodyTextSig: string,
+    plainLength: number,
   ): string | undefined => {
     const byEl = keyByElement.get(turn.element);
     if (byEl && recordByKey.has(byEl)) return byEl;
 
     if (turn.messageId) {
+      const existing = accumulated.find((rec) => rec.messageId === turn.messageId);
+      if (existing) return existing.key;
+    }
+
+    if (turn.testId) {
       const existing = accumulated.find(
-        (rec) => rec.messageId === turn.messageId && !doc.contains(rec.element),
+        (rec) => rec.testId === turn.testId && rec.role === turn.role,
       );
       if (existing) return existing.key;
     }
 
     if (turn.turnIndex !== undefined) {
       const existing = accumulated.find(
-        (rec) =>
-          rec.turnIndex === turn.turnIndex &&
-          rec.role === turn.role &&
-          !doc.contains(rec.element),
+        (rec) => rec.turnIndex === turn.turnIndex && rec.role === turn.role,
       );
       if (existing) return existing.key;
     }
 
-    const sigMatch = accumulated.find(
-      (rec) => rec.textSignature === bodyTextSig && !doc.contains(rec.element),
-    );
+    const sigMatch = accumulated.find((rec) => {
+      if (rec.textSignature !== bodyTextSig) return false;
+      if (!doc.contains(rec.element)) return true;
+      // Avoid collapsing two genuinely distinct ultra-short user messages (e.g. "Yes" / "Yes")
+      // when both remain mounted as separate turns without IDs, while deduplicating all repeated
+      // assistant responses and substantial re-renders.
+      return plainLength >= 25 || (turn.role === 'assistant' && plainLength >= 15);
+    });
     return sigMatch?.key;
   };
 
@@ -1123,28 +1349,39 @@ export async function extractConversationFromDocument(
       if (existingElKey) {
         const existingRec = recordByKey.get(existingElKey);
         if (existingRec && existingRec.sourceLength === sourceLen) {
-          snapKeys.push(existingElKey);
+          if (!snapKeys.includes(existingElKey)) snapKeys.push(existingElKey);
           continue;
         }
       }
 
-      const { blocks, citations, images } = extractDomMessageBody(turn.element, urlString);
+      const { blocks, citations, images } = extractDomMessageBody(turn.element, urlString, turn.role);
       const plain = blocksToPlainText(blocks);
+      const plainLen = plain.replace(/\s+/g, ' ').trim().length;
       const textSig = buildContentSignature(turn.role, plain, images.length);
-      const matchedKey = existingElKey ?? findExistingKeyForTurn(turn, textSig);
+      const matchedKey = existingElKey ?? findExistingKeyForTurn(turn, textSig, plainLen);
 
       if (matchedKey && recordByKey.has(matchedKey)) {
         const rec = recordByKey.get(matchedKey)!;
-        rec.element = turn.element;
-        rec.sourceLength = sourceLen;
-        rec.textSignature = textSig;
-        rec.blocks = blocks;
-        rec.citations = citations;
-        rec.images = images;
-        rec.timestamp = rec.timestamp ?? turn.timestamp;
-        rec.modelSlug = rec.modelSlug ?? turn.modelSlug;
-        keyByElement.set(turn.element, matchedKey);
-        snapKeys.push(matchedKey);
+        const stillMountedDuplicate =
+          rec.element !== turn.element &&
+          doc.contains(rec.element) &&
+          sourceLen <= rec.sourceLength;
+        if (!stillMountedDuplicate) {
+          rec.element = turn.element;
+          rec.turnIndex = rec.turnIndex ?? turn.turnIndex;
+          rec.testId = rec.testId ?? turn.testId;
+          rec.messageId = rec.messageId ?? turn.messageId;
+          rec.sourceLength = sourceLen;
+          rec.plainLength = plainLen;
+          rec.textSignature = textSig;
+          rec.blocks = blocks;
+          rec.citations = citations;
+          rec.images = images;
+          rec.timestamp = rec.timestamp ?? turn.timestamp;
+          rec.modelSlug = rec.modelSlug ?? turn.modelSlug;
+          keyByElement.set(turn.element, matchedKey);
+        }
+        if (!snapKeys.includes(matchedKey)) snapKeys.push(matchedKey);
         continue;
       }
 
@@ -1153,6 +1390,7 @@ export async function extractConversationFromDocument(
         key: newKey,
         element: turn.element,
         turnIndex: turn.turnIndex,
+        testId: turn.testId,
         messageId: turn.messageId,
         role: turn.role,
         authorRole: turn.authorRole,
@@ -1161,6 +1399,7 @@ export async function extractConversationFromDocument(
         strategy: snap.strategy,
         isHeuristicFallback: snap.isHeuristicFallback,
         textSignature: textSig,
+        plainLength: plainLen,
         sourceLength: sourceLen,
         blocks,
         citations,
@@ -1365,11 +1604,7 @@ export async function extractConversationFromDocument(
     // Keep generated ID
   }
 
-  const rawTitle = doc.title?.replace(/\s*\|\s*ChatGPT$/i, '').trim();
-  const h1Title = doc.querySelector('h1')?.textContent?.trim();
-  const cleanedRawTitle = rawTitle && rawTitle !== 'ChatGPT' ? cleanTitleOrHeadingText(rawTitle) : '';
-  const cleanedH1Title = h1Title ? cleanTitleOrHeadingText(h1Title) : '';
-  const title = cleanedRawTitle || cleanedH1Title || 'ChatGPT Conversation';
+  const title = extractConversationTitle(doc, convId, messages);
 
   return {
     schemaVersion: CONVERSATION_SCHEMA_VERSION,
