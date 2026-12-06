@@ -2,7 +2,7 @@ import { PDFDocument } from 'pdf-lib';
 import type { Conversation, Message } from '../../core/models/conversation';
 import type { JobChunkRecord } from '../../core/models/job';
 import type { ExportSettings } from '../../core/models/settings';
-import { selectMessagesForBranchScope } from '../../core/branches/branch-builder';
+import { selectMessagesForExport } from '../../core/branches/branch-builder';
 import type { StoredAssetRecord } from '../../storage/database';
 import { db } from '../../storage/database';
 import { getJobChunks, saveChunkCheckpoint } from '../../storage/jobs';
@@ -71,7 +71,7 @@ export async function exportToPdf(options: {
   const engine = options.engine ?? new LocalTypstEngine();
   const warnings: string[] = [];
 
-  const messages = selectMessagesForBranchScope(conversation, settings.advanced.branchScope);
+  const messages = selectMessagesForExport(conversation, settings.advanced);
   const totalBytesEstimate = messages.reduce(
     (acc, m) => acc + (m.rawText?.length ?? 0) + 200,
     0,
@@ -245,6 +245,7 @@ export async function exportToPdf(options: {
           messagesSlice: plan.messages,
           startMessageIndex: plan.startIndex,
           startPage: runningPage,
+          totalMessageCount: messages.length,
           settings: settings.pdf,
           assetBinaries,
         });

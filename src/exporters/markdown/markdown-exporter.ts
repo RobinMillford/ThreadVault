@@ -5,7 +5,7 @@ import type {
   Message,
 } from '../../core/models/conversation';
 import type { ExportSettings } from '../../core/models/settings';
-import { selectMessagesForBranchScope } from '../../core/branches/branch-builder';
+import { filterConversationForSelection } from '../../core/branches/branch-builder';
 import {
   cleanExtractedProseText,
   cleanTitleOrHeadingText,
@@ -226,9 +226,10 @@ export function exportToMarkdown(
   settings: ExportSettings,
   assetBinaries?: Map<string, StoredAssetRecord>,
 ): { markdown: string; exportedMessageCount: number } {
-  const messages = selectMessagesForBranchScope(conversation, settings.advanced.branchScope);
+  const scoped = filterConversationForSelection(conversation, settings.advanced);
+  const messages = scoped.messages;
   const { zipPathByAssetId: assetPaths } = resolveBundleAssetPaths(
-    conversation.assets,
+    scoped.assets,
     assetBinaries,
     {
       includeAttachments: settings.advanced.includeAttachments,

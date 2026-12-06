@@ -1,3 +1,4 @@
+import { selectMessagesForExport } from '../src/core/branches/branch-builder';
 import type { ExportJob } from '../src/core/models/job';
 import type {
   ExtensionMessage,
@@ -173,9 +174,12 @@ export default defineBackground(() => {
           if (!conv) {
             throw new Error('Conversation not found in storage.');
           }
-          if (conv.messages.length === 0 && !msg.settings.advanced.allowEmptyExport) {
+          const selectedCount = selectMessagesForExport(conv, msg.settings.advanced).length;
+          if (selectedCount === 0 && !msg.settings.advanced.allowEmptyExport) {
             throw new Error(
-              'Cannot export an empty conversation (0 messages). Capture a loaded ChatGPT thread or import an official archive first.',
+              conv.messages.length === 0
+                ? 'Cannot export an empty conversation (0 messages). Capture a loaded ChatGPT thread or import an official archive first.'
+                : 'Cannot export: 0 messages are selected. Select at least one message in Message Selection.',
             );
           }
           const jobId = makeId('job');

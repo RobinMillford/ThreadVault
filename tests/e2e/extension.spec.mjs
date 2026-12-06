@@ -139,6 +139,16 @@ async function run() {
     await page.waitForSelector('text=1 assets', { timeout: 5000 });
     await page.waitForSelector('text=COMPLETE', { timeout: 5000 });
 
+    // Exercise Message Selection controls (Assistant Only -> Pick Messages -> restore All)
+    await page.waitForSelector('[data-testid="message-selection-card"]', { timeout: 5000 });
+    await page.click('button:has-text("Assistant Only (2)")');
+    await page.waitForSelector('text=2 / 4 selected', { timeout: 5000 });
+    await page.click('button:has-text("Pick Messages")');
+    await page.waitForSelector('.tv-msg-list', { timeout: 5000 });
+    await page.click('button:has-text("All (4)")');
+    await page.waitForSelector('text=4 / 4 selected', { timeout: 5000 });
+    await page.click('button:has-text("Hide Messages")');
+
     // Select all 5 formats
     for (const labelText of ['Markdown', 'HTML', 'JSON', 'ZIP Package']) {
       const cb = page.locator(`label:has-text("${labelText}") input[type="checkbox"]`);

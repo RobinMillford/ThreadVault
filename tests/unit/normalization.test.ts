@@ -1,7 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import { parseOfficialChatGptExport } from '../../src/adapters/official-import/chatgpt-json';
 import { parseThreadVaultJson } from '../../src/adapters/official-import/threadvault-json';
-import { selectMessagesForBranchScope } from '../../src/core/branches/branch-builder';
+import {
+  filterConversationForSelection,
+  selectMessagesForBranchScope,
+  selectMessagesForExport,
+} from '../../src/core/branches/branch-builder';
 import { normalizeLatexDelimiters, parseMarkdownToBlocks } from '../../src/core/normalization/markdown-parser';
 import { sanitizeHtmlString } from '../../src/core/normalization/html-parser';
 import { SAMPLE_CHATGPT_JSON } from '../fixtures/sample-conversations';
@@ -59,5 +63,44 @@ describe('Conversation Normalization & Branch Reconstruction', () => {
     expect(clean).not.toContain('<script');
     expect(clean).not.toContain('onclick');
     expect(clean).toContain('Hello');
+  });
+
+  it('filters messages by roleFilter, excludedMessageIds, and includedMessageIds while pruning unused assets', () => {
+    const [conv] = parseOfficialChatGptExport([SAMPLE_CHATGPT_JSON]);
+    expect(conv).toBeDefined();
+
+    const assistantOnly = selectMessagesForExport(conv!, {
+      branchScope: 'active',
+      roleFilter: 'assistant',
+    });
+    expect(assistantOnly.map((m) => m.id)).toEqual(['msg-2', 'msg-4a']);
+    expect(assistantOnly.every((m) => m.role === 'assistant')).toBe(true);
+
+    const userOnly = selectMessagesForExport(conv!, {
+      branchScope: 'active',
+      roleFilter: 'user',
+    });
+    expect(userOnly.map((m) => m.id)).toEqual(['msg-1', 'msg-3']);
+
+    const withoutMiddle = selectMessagesForExport(conv!, {
+      branchScope: 'active',
+      excludedMessageIds: ['msg-2', 'msg-3'],
+    });
+    expect(withoutMiddle.map((m) => m.id)).toEqual(['msg-1', 'msg-4a']);
+
+    const explicitPick = selectMessagesForExport(conv!, {
+      branchScope: 'all',
+      includedMessageIds: ['msg-1', 'msg-3', 'msg-3b'],
+      excludedMessageIds: ['msg-3'],
+    });
+    expect(explicitPick.map((m) => m.id)).toEqual(['msg-1', 'msg-3b']);
+
+    // msg-3 holds file-att-1 and msg-4a holds file-img-001; excluding msg-3 should prune file-att-1 while keeping msg-4a's file-img-001
+    const scopedConv = filterConversationForSelection(conv!, {
+      branchScope: 'active',
+      excludedMessageIds: ['msg-3'],
+    });
+    expect(scopedConv.messages.map((m) => m.id)).toEqual(['msg-1', 'msg-2', 'msg-4a']);
+    expect(scopedConv.assets.map((a) => a.id)).toEqual(['file-img-001']);
   });
 });

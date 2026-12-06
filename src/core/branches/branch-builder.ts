@@ -1,4 +1,5 @@
-import type { Branch, Conversation, Message } from '../models/conversation';
+import type { Branch, ContentBlock, Conversation, Message } from '../models/conversation';
+import type { MessageRoleFilter } from '../models/settings';
 
 export interface MappingNodeLike {
   id: string;
@@ -160,4 +161,119 @@ export function selectMessagesForBranchScope(
     return [...conversation.messages].sort((a, b) => a.orderIndex - b.orderIndex);
   }
   return filtered.sort((a, b) => a.orderIndex - b.orderIndex);
+}
+
+export interface MessageSelectionOptions {
+  branchScope: 'active' | 'all';
+  roleFilter?: MessageRoleFilter;
+  includedMessageIds?: string[];
+  excludedMessageIds?: string[];
+}
+
+export function hasCustomMessageFilter(options?: Partial<MessageSelectionOptions>): boolean {
+  if (!options) return false;
+  return Boolean(
+    (options.roleFilter && options.roleFilter !== 'all') ||
+      options.includedMessageIds !== undefined ||
+      (options.excludedMessageIds && options.excludedMessageIds.length > 0),
+  );
+}
+
+export function selectMessagesForExport(
+  conversation: Conversation,
+  options?: MessageSelectionOptions,
+): Message[] {
+  const scope = options?.branchScope ?? 'active';
+  let selected = selectMessagesForBranchScope(conversation, scope);
+
+  const roleFilter = options?.roleFilter;
+  if (roleFilter === 'assistant' || roleFilter === 'user') {
+    selected = selected.filter((m) => m.role === roleFilter);
+  }
+
+  if (options?.includedMessageIds !== undefined) {
+    const includedSet = new Set(options.includedMessageIds);
+    selected = selected.filter((m) => includedSet.has(m.id));
+  }
+
+  if (options?.excludedMessageIds && options.excludedMessageIds.length > 0) {
+    const excludedSet = new Set(options.excludedMessageIds);
+    selected = selected.filter((m) => !excludedSet.has(m.id));
+  }
+
+  return selected;
+}
+
+function collectAssetIdsFromBlocks(blocks: ContentBlock[], out: Set<string>): void {
+  for (const block of blocks) {
+    switch (block.type) {
+      case 'image':
+      case 'attachment':
+        if (block.assetId) out.add(block.assetId);
+        break;
+      case 'paragraph':
+      case 'heading':
+        for (const inline of block.inlines) {
+          if (inline.type === 'image' && inline.assetId) {
+            out.add(inline.assetId);
+          }
+        }
+        break;
+      case 'list':
+        for (const item of block.items) {
+          collectAssetIdsFromBlocks(item.blocks, out);
+        }
+        break;
+      case 'blockquote':
+      case 'callout':
+        collectAssetIdsFromBlocks(block.blocks, out);
+        break;
+      case 'table':
+        for (const cell of block.headers) {
+          for (const inline of cell) {
+            if (inline.type === 'image' && inline.assetId) out.add(inline.assetId);
+          }
+        }
+        for (const row of block.rows) {
+          for (const cell of row) {
+            for (const inline of cell) {
+              if (inline.type === 'image' && inline.assetId) out.add(inline.assetId);
+            }
+          }
+        }
+        break;
+      default:
+        break;
+    }
+  }
+}
+
+export function collectUsedAssetIdsFromMessages(messages: Message[]): Set<string> {
+  const used = new Set<string>();
+  for (const msg of messages) {
+    for (const attId of msg.attachments) {
+      used.add(attId);
+    }
+    collectAssetIdsFromBlocks(msg.blocks, used);
+  }
+  return used;
+}
+
+export function filterConversationForSelection(
+  conversation: Conversation,
+  options?: MessageSelectionOptions,
+): Conversation {
+  const selectedMessages = selectMessagesForExport(conversation, options);
+  if (!hasCustomMessageFilter(options) && selectedMessages.length === conversation.messages.length) {
+    return conversation;
+  }
+  const usedAssetIds = collectUsedAssetIdsFromMessages(selectedMessages);
+  const filteredAssets = hasCustomMessageFilter(options)
+    ? conversation.assets.filter((asset) => usedAssetIds.has(asset.id))
+    : conversation.assets;
+  return {
+    ...conversation,
+    messages: selectedMessages,
+    assets: filteredAssets,
+  };
 }

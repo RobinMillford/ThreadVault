@@ -2,7 +2,7 @@ import * as pdfjsLib from 'pdfjs-dist/legacy/build/pdf.mjs';
 import type { Conversation } from '../core/models/conversation';
 import type { VerificationReport } from '../core/models/job';
 import type { ExportFormat, ExportSettings } from '../core/models/settings';
-import { selectMessagesForBranchScope } from '../core/branches/branch-builder';
+import { filterConversationForSelection } from '../core/branches/branch-builder';
 
 if (typeof chrome !== 'undefined' && chrome.runtime?.getURL) {
   pdfjsLib.GlobalWorkerOptions.workerSrc = chrome.runtime.getURL('wasm/pdf.worker.min.mjs');
@@ -19,11 +19,8 @@ export interface VerificationInput {
 }
 
 export async function verifyExportOutputs(input: VerificationInput): Promise<VerificationReport> {
-  const expectedMessages = selectMessagesForBranchScope(
-    input.conversation,
-    input.settings.advanced.branchScope,
-  );
-  const expectedCount = expectedMessages.length;
+  const scoped = filterConversationForSelection(input.conversation, input.settings.advanced);
+  const expectedCount = scoped.messages.length;
   const sourceMessageCount =
     input.conversation.extraction?.sourceMessageCount ?? input.conversation.messages.length;
 
@@ -141,7 +138,7 @@ export async function verifyExportOutputs(input: VerificationInput): Promise<Ver
     }
   }
 
-  const missingAssets = input.conversation.assets
+  const missingAssets = scoped.assets
     .filter((a) => a.status !== 'available')
     .map((a) => a.filename);
 

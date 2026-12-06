@@ -1,7 +1,12 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { importConversationsFromFile } from '../../src/adapters';
-import type { Conversation } from '../../src/core/models/conversation';
+import {
+  collectUsedAssetIdsFromMessages,
+  selectMessagesForBranchScope,
+} from '../../src/core/branches/branch-builder';
+import type { Conversation, Message } from '../../src/core/models/conversation';
 import type { ExportJob } from '../../src/core/models/job';
+import { blocksToPlainText } from '../../src/core/normalization/markdown-parser';
 import {
   DEFAULT_EXPORT_SETTINGS,
   type ExportFormat,
@@ -20,6 +25,50 @@ import { listConversations, saveConversation } from '../../src/storage/conversat
 import { getJob, listJobs, loadSettings, saveSettings } from '../../src/storage/jobs';
 
 const TERMINAL_STAGES = new Set(['completed', 'failed', 'cancelled']);
+const EXCLUDED_STORAGE_KEY = 'threadvault_excluded_msgs_v1';
+
+function loadExcludedMap(): Record<string, string[]> {
+  try {
+    const raw = window.localStorage.getItem(EXCLUDED_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed as Record<string, string[]>;
+    }
+  } catch {
+    // Ignore restricted storage contexts
+  }
+  return {};
+}
+
+function saveExcludedMap(next: Record<string, string[]>): void {
+  try {
+    window.localStorage.setItem(EXCLUDED_STORAGE_KEY, JSON.stringify(next));
+  } catch {
+    // Ignore quota / restricted storage contexts
+  }
+}
+
+function getMessagePreviewText(msg: Message, maxLen = 78): string {
+  const plain = (blocksToPlainText(msg.blocks) || msg.rawText || '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!plain) {
+    if (msg.blocks.some((b) => b.type === 'image') || msg.attachments.length > 0) {
+      return '[Image / Attachment]';
+    }
+    return '(Empty message)';
+  }
+  return plain.length > maxLen ? `${plain.slice(0, maxLen - 1)}…` : plain;
+}
+
+function getMessageImageCount(msg: Message): number {
+  let count = 0;
+  for (const block of msg.blocks) {
+    if (block.type === 'image') count++;
+  }
+  return count;
+}
 
 function formatElapsed(createdAt: string, completedAt?: string): string {
   const start = new Date(createdAt).getTime();
@@ -62,12 +111,165 @@ export function App() {
   const [statusError, setStatusError] = useState<string | null>(null);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [confirmEmptyExport, setConfirmEmptyExport] = useState<boolean>(false);
+  const [excludedByConvId, setExcludedByConvId] = useState<Record<string, string[]>>(() =>
+    loadExcludedMap(),
+  );
+  const [showMessagePicker, setShowMessagePicker] = useState<boolean>(false);
+  const [msgFilterQuery, setMsgFilterQuery] = useState<string>('');
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const selectedConversation = useMemo(
     () => conversations.find((c) => c.id === selectedConvId) ?? conversations[0] ?? null,
     [conversations, selectedConvId],
   );
+
+  const branchMessages = useMemo(
+    () =>
+      selectedConversation
+        ? selectMessagesForBranchScope(selectedConversation, settings.advanced.branchScope)
+        : [],
+    [selectedConversation, settings.advanced.branchScope],
+  );
+
+  const excludedIdList = useMemo(() => {
+    if (!selectedConversation) return [];
+    const validIds = new Set(branchMessages.map((m) => m.id));
+    return (excludedByConvId[selectedConversation.id] ?? []).filter((id) => validIds.has(id));
+  }, [selectedConversation, branchMessages, excludedByConvId]);
+
+  const excludedSet = useMemo(() => new Set(excludedIdList), [excludedIdList]);
+
+  const selectedExportMessages = useMemo(
+    () => branchMessages.filter((m) => !excludedSet.has(m.id)),
+    [branchMessages, excludedSet],
+  );
+
+  const roleCounts = useMemo(() => {
+    let totalUser = 0;
+    let totalAssistant = 0;
+    let totalOther = 0;
+    let selectedUser = 0;
+    let selectedAssistant = 0;
+    let selectedOther = 0;
+
+    for (const msg of branchMessages) {
+      const isSelected = !excludedSet.has(msg.id);
+      if (msg.role === 'user') {
+        totalUser++;
+        if (isSelected) selectedUser++;
+      } else if (msg.role === 'assistant') {
+        totalAssistant++;
+        if (isSelected) selectedAssistant++;
+      } else {
+        totalOther++;
+        if (isSelected) selectedOther++;
+      }
+    }
+
+    return {
+      totalUser,
+      totalAssistant,
+      totalOther,
+      selectedUser,
+      selectedAssistant,
+      selectedOther,
+    };
+  }, [branchMessages, excludedSet]);
+
+  const activeSelectionPreset = useMemo<'all' | 'assistant' | 'user' | 'none' | 'custom'>(() => {
+    if (branchMessages.length === 0 || excludedIdList.length === 0) return 'all';
+    if (selectedExportMessages.length === 0) return 'none';
+    if (
+      roleCounts.totalAssistant > 0 &&
+      roleCounts.selectedAssistant === roleCounts.totalAssistant &&
+      selectedExportMessages.length === roleCounts.totalAssistant
+    ) {
+      return 'assistant';
+    }
+    if (
+      roleCounts.totalUser > 0 &&
+      roleCounts.selectedUser === roleCounts.totalUser &&
+      selectedExportMessages.length === roleCounts.totalUser
+    ) {
+      return 'user';
+    }
+    return 'custom';
+  }, [branchMessages.length, excludedIdList.length, selectedExportMessages.length, roleCounts]);
+
+  const filteredPickerMessages = useMemo(() => {
+    const q = msgFilterQuery.trim().toLowerCase();
+    return branchMessages
+      .map((msg, idx) => ({ msg, idx }))
+      .filter(({ msg, idx }) => {
+        if (!q) return true;
+        const preview = getMessagePreviewText(msg, 160).toLowerCase();
+        const roleText = msg.role.toLowerCase();
+        const numText = `#${idx + 1}`;
+        return preview.includes(q) || roleText.includes(q) || numText.includes(q);
+      });
+  }, [branchMessages, msgFilterQuery]);
+
+  function updateConversationExclusions(convId: string, nextExcludedIds: string[]) {
+    setExcludedByConvId((prev) => {
+      const next = { ...prev };
+      if (nextExcludedIds.length === 0) {
+        delete next[convId];
+      } else {
+        next[convId] = nextExcludedIds;
+      }
+      saveExcludedMap(next);
+      return next;
+    });
+  }
+
+  function applySelectionPreset(preset: 'all' | 'assistant' | 'user' | 'none') {
+    if (!selectedConversation) return;
+    if (preset === 'all') {
+      updateConversationExclusions(selectedConversation.id, []);
+    } else if (preset === 'assistant') {
+      updateConversationExclusions(
+        selectedConversation.id,
+        branchMessages.filter((m) => m.role !== 'assistant').map((m) => m.id),
+      );
+    } else if (preset === 'user') {
+      updateConversationExclusions(
+        selectedConversation.id,
+        branchMessages.filter((m) => m.role !== 'user').map((m) => m.id),
+      );
+    } else {
+      updateConversationExclusions(
+        selectedConversation.id,
+        branchMessages.map((m) => m.id),
+      );
+    }
+    setConfirmEmptyExport(false);
+  }
+
+  function toggleMessageIncluded(msgId: string) {
+    if (!selectedConversation) return;
+    const next = new Set(excludedIdList);
+    if (next.has(msgId)) {
+      next.delete(msgId);
+    } else {
+      next.add(msgId);
+    }
+    updateConversationExclusions(selectedConversation.id, Array.from(next));
+    setConfirmEmptyExport(false);
+  }
+
+  function setVisibleMessagesIncluded(include: boolean) {
+    if (!selectedConversation) return;
+    const next = new Set(excludedIdList);
+    for (const { msg } of filteredPickerMessages) {
+      if (include) {
+        next.delete(msg.id);
+      } else {
+        next.add(msg.id);
+      }
+    }
+    updateConversationExclusions(selectedConversation.id, Array.from(next));
+    setConfirmEmptyExport(false);
+  }
 
   async function refreshState() {
     const [convs, jobs, savedSettings] = await Promise.all([
@@ -178,22 +380,27 @@ export function App() {
 
   async function handleStartExport() {
     if (!selectedConversation) return;
-    if (selectedConversation.messages.length === 0 && !confirmEmptyExport) {
+    if (selectedExportMessages.length === 0 && !confirmEmptyExport) {
       setStatusError(
-        'Export blocked: this conversation has 0 messages. Confirm empty export below or import/capture a conversation with messages.',
+        selectedConversation.messages.length === 0
+          ? 'Export blocked: this conversation has 0 messages. Confirm empty export below or import/capture a conversation with messages.'
+          : 'Export blocked: 0 messages are selected. Select at least one message in Message Selection or confirm empty export.',
       );
       return;
     }
     setStatusError(null);
     setBusyAction('export');
     try {
-      const effectiveSettings: ExportSettings =
-        selectedConversation.messages.length === 0 && confirmEmptyExport
-          ? {
-              ...settings,
-              advanced: { ...settings.advanced, allowEmptyExport: true },
-            }
-          : settings;
+      const effectiveSettings: ExportSettings = {
+        ...settings,
+        advanced: {
+          ...settings.advanced,
+          ...(excludedIdList.length > 0 ? { excludedMessageIds: excludedIdList } : {}),
+          ...(selectedExportMessages.length === 0 && confirmEmptyExport
+            ? { allowEmptyExport: true }
+            : {}),
+        },
+      };
       const res = (await chrome.runtime.sendMessage({
         type: 'BG_START_EXPORT',
         conversationId: selectedConversation.id,
@@ -249,12 +456,16 @@ export function App() {
   }
 
   const isRunning = activeJob !== null && !TERMINAL_STAGES.has(activeJob.stage) && activeJob.stage !== 'ready';
-  const selectedImageCount = selectedConversation
-    ? selectedConversation.assets.filter((a) => a.kind === 'image').length
-    : 0;
+  const selectedImageCount = useMemo(() => {
+    if (!selectedConversation) return 0;
+    const usedIds = collectUsedAssetIdsFromMessages(selectedExportMessages);
+    return selectedConversation.assets.filter(
+      (a) => a.kind === 'image' && (excludedIdList.length === 0 || usedIds.has(a.id)),
+    ).length;
+  }, [selectedConversation, selectedExportMessages, excludedIdList.length]);
   const isLargeExport =
     selectedConversation !== null &&
-    (selectedConversation.messages.length >= 100 || selectedImageCount >= 25);
+    (selectedExportMessages.length >= 100 || selectedImageCount >= 25);
   const includesHeavyPdf =
     settings.formats.includes('pdf') ||
     (settings.formats.includes('zip') && settings.formats.length === 1);
@@ -366,8 +577,156 @@ export function App() {
           )}
       </section>
 
+      {selectedConversation && branchMessages.length > 0 && (
+        <section className="tv-card" data-testid="message-selection-card">
+          <div className="tv-card-title">
+            <span>2. Message Selection</span>
+            <span className="tv-meta-line" style={{ fontWeight: 600, textTransform: 'none' }}>
+              {selectedExportMessages.length} / {branchMessages.length} selected
+            </span>
+          </div>
+
+          <div className="tv-pill-row">
+            <button
+              type="button"
+              className={`tv-pill ${activeSelectionPreset === 'all' ? 'tv-pill-active' : ''}`}
+              onClick={() => applySelectionPreset('all')}
+            >
+              All ({branchMessages.length})
+            </button>
+            <button
+              type="button"
+              className={`tv-pill ${activeSelectionPreset === 'assistant' ? 'tv-pill-active' : ''}`}
+              disabled={roleCounts.totalAssistant === 0}
+              onClick={() => applySelectionPreset('assistant')}
+            >
+              Assistant Only ({roleCounts.totalAssistant})
+            </button>
+            <button
+              type="button"
+              className={`tv-pill ${activeSelectionPreset === 'user' ? 'tv-pill-active' : ''}`}
+              disabled={roleCounts.totalUser === 0}
+              onClick={() => applySelectionPreset('user')}
+            >
+              User Only ({roleCounts.totalUser})
+            </button>
+            <button
+              type="button"
+              className={`tv-pill ${activeSelectionPreset === 'none' ? 'tv-pill-active' : ''}`}
+              onClick={() => applySelectionPreset('none')}
+            >
+              Clear
+            </button>
+            <button
+              type="button"
+              className="tv-pill"
+              style={{ marginLeft: 'auto' }}
+              onClick={() => setShowMessagePicker((v) => !v)}
+            >
+              {showMessagePicker ? 'Hide Messages' : 'Pick Messages'}
+            </button>
+          </div>
+
+          <div className="tv-meta-line">
+            User: {roleCounts.selectedUser}/{roleCounts.totalUser} · Assistant:{' '}
+            {roleCounts.selectedAssistant}/{roleCounts.totalAssistant}
+            {roleCounts.totalOther > 0
+              ? ` · Other: ${roleCounts.selectedOther}/${roleCounts.totalOther}`
+              : ''}
+            {activeSelectionPreset === 'custom' ? ' · Custom selection' : ''}
+          </div>
+
+          {showMessagePicker && (
+            <>
+              <div className="tv-row" style={{ gap: 6 }}>
+                <input
+                  type="text"
+                  className="tv-search-input"
+                  placeholder="Filter messages by text, role, or #number..."
+                  value={msgFilterQuery}
+                  onChange={(e) => setMsgFilterQuery(e.target.value)}
+                />
+                {msgFilterQuery.trim() && (
+                  <>
+                    <button
+                      type="button"
+                      className="tv-pill"
+                      onClick={() => setVisibleMessagesIncluded(true)}
+                    >
+                      Keep Match
+                    </button>
+                    <button
+                      type="button"
+                      className="tv-pill"
+                      onClick={() => setVisibleMessagesIncluded(false)}
+                    >
+                      Drop Match
+                    </button>
+                  </>
+                )}
+              </div>
+
+              <div className="tv-msg-list">
+                {filteredPickerMessages.length === 0 ? (
+                  <div className="tv-meta-line" style={{ padding: 4 }}>
+                    No messages match &ldquo;{msgFilterQuery}&rdquo;.
+                  </div>
+                ) : (
+                  filteredPickerMessages.map(({ msg, idx }) => {
+                    const checked = !excludedSet.has(msg.id);
+                    const imgCount = getMessageImageCount(msg);
+                    const roleClass =
+                      msg.role === 'user'
+                        ? 'tv-role-user'
+                        : msg.role === 'assistant'
+                          ? 'tv-role-assistant'
+                          : 'tv-role-other';
+                    const roleLabel =
+                      msg.role === 'user'
+                        ? 'User'
+                        : msg.role === 'assistant'
+                          ? 'Assistant'
+                          : msg.authorRole || 'Other';
+
+                    return (
+                      <label
+                        key={msg.id}
+                        className={`tv-msg-item ${checked ? '' : 'is-excluded'}`}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() => toggleMessageIncluded(msg.id)}
+                          style={{ marginTop: 2, flexShrink: 0 }}
+                        />
+                        <div style={{ flex: 1, minWidth: 0 }}>
+                          <div className="tv-msg-meta">
+                            <strong>#{idx + 1}</strong>
+                            <span className={`tv-role-pill ${roleClass}`}>{roleLabel}</span>
+                            {imgCount > 0 && (
+                              <span className="tv-meta-line">
+                                [{imgCount} {imgCount === 1 ? 'image' : 'images'}]
+                              </span>
+                            )}
+                          </div>
+                          <div className="tv-msg-preview">{getMessagePreviewText(msg)}</div>
+                        </div>
+                      </label>
+                    );
+                  })
+                )}
+              </div>
+            </>
+          )}
+        </section>
+      )}
+
       <section className="tv-card">
-        <div className="tv-card-title">2. Export Formats</div>
+        <div className="tv-card-title">
+          {selectedConversation && branchMessages.length > 0
+            ? '3. Export Formats'
+            : '2. Export Formats'}
+        </div>
         <div className="tv-formats">
           {(
             [
@@ -391,7 +750,11 @@ export function App() {
       </section>
 
       <section className="tv-card">
-        <div className="tv-card-title">3. PDF & Layout Settings</div>
+        <div className="tv-card-title">
+          {selectedConversation && branchMessages.length > 0
+            ? '4. PDF & Layout Settings'
+            : '3. PDF & Layout Settings'}
+        </div>
         <div className="tv-grid-2">
           <label className="tv-field">
             <span>Template</span>
@@ -631,7 +994,7 @@ export function App() {
             !selectedConversation ||
             isRunning ||
             busyAction === 'export' ||
-            (selectedConversation.messages.length === 0 && !confirmEmptyExport)
+            (selectedExportMessages.length === 0 && !confirmEmptyExport)
           }
           onClick={handleStartExport}
         >
@@ -648,10 +1011,20 @@ export function App() {
         )}
       </div>
 
-      {selectedConversation && selectedConversation.messages.length === 0 && (
+      {selectedConversation && selectedExportMessages.length === 0 && (
         <div className="tv-warning-box">
           <div>
-            <strong>0 messages detected:</strong> Exporting is disabled to avoid generating an empty 2-page PDF.
+            {selectedConversation.messages.length === 0 ? (
+              <>
+                <strong>0 messages detected:</strong> Exporting is disabled to avoid generating an
+                empty 2-page PDF.
+              </>
+            ) : (
+              <>
+                <strong>0 messages selected:</strong> All {branchMessages.length} messages are
+                currently excluded. Select at least one message above to export.
+              </>
+            )}
           </div>
           <label className="tv-check" style={{ marginTop: 4 }}>
             <input
@@ -668,7 +1041,7 @@ export function App() {
         <div className="tv-warning-box" data-testid="large-export-safeguard">
           <div>
             <strong>Large conversation safeguard:</strong>{' '}
-            {selectedConversation.messages.length} messages, {selectedImageCount} images.
+            {selectedExportMessages.length} selected messages, {selectedImageCount} images.
             Long live-DOM scroll scans may miss virtualized turns, and image-heavy multi-thousand-page PDFs can require high memory/time.
           </div>
           <div style={{ marginTop: 4 }}>

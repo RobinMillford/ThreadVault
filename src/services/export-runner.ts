@@ -1,4 +1,4 @@
-import { selectMessagesForBranchScope } from '../core/branches/branch-builder';
+import { filterConversationForSelection } from '../core/branches/branch-builder';
 import type { GeneratedFileMeta } from '../core/models/job';
 import type { ExportFormat } from '../core/models/settings';
 import { acquireConversationAssets } from '../acquisition/asset-fetcher';
@@ -49,13 +49,13 @@ export async function runExportJob(
     throw new Error(`Conversation ${job.conversationId} not found`);
   }
 
-  const selectedMessages = selectMessagesForBranchScope(
-    conversation,
-    job.settings.advanced.branchScope,
-  );
+  const scopedConversation = filterConversationForSelection(conversation, job.settings.advanced);
+  const selectedMessages = scopedConversation.messages;
   if (selectedMessages.length === 0 && !job.settings.advanced.allowEmptyExport) {
     const emptyMsg =
-      'Cannot export: conversation contains 0 messages. Capture a loaded ChatGPT conversation or import an official archive (.json / .zip).';
+      conversation.messages.length === 0
+        ? 'Cannot export: conversation contains 0 messages. Capture a loaded ChatGPT conversation or import an official archive (.json / .zip).'
+        : 'Cannot export: 0 messages match the current message selection. Select at least one message before exporting.';
     await updateJob(jobId, {
       stage: 'failed',
       errorDetails: emptyMsg,
@@ -70,7 +70,7 @@ export async function runExportJob(
   };
 
   const warnings: string[] = [...job.warnings];
-  const imageAssetsCount = conversation.assets.filter((a) => a.kind === 'image').length;
+  const imageAssetsCount = scopedConversation.assets.filter((a) => a.kind === 'image').length;
   const requested = new Set<ExportFormat>(job.requestedFormats);
   const needsZip = requested.has('zip');
   // When ZIP is requested alongside specific formats (or alone), build selected formats (defaulting to all 4 if only 'zip' was checked)
@@ -118,13 +118,13 @@ export async function runExportJob(
   try {
     await updateJob(jobId, {
       stage: 'assets',
-      messagesDiscovered: conversation.messages.length,
-      assetsTotal: conversation.assets.length,
+      messagesDiscovered: selectedMessages.length,
+      assetsTotal: scopedConversation.assets.length,
       failedChunks: [],
     });
 
     const { assetBinaries, warnings: assetWarnings } = await acquireConversationAssets(
-      conversation,
+      scopedConversation,
       {
         includeImages: job.settings.pdf.includeImages,
         onProgress: async (processed) => {
@@ -286,7 +286,7 @@ export async function runExportJob(
     if (needsZip) {
       await updateJob(jobId, { stage: 'packaging_zip' });
       const zipBlob = await packageZipArchive({
-        conversation,
+        conversation: scopedConversation,
         files: generatedEntries.map((e) => ({
           format: e.format,
           filename: e.format === 'pdf'

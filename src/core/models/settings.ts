@@ -10,6 +10,8 @@ export type ImageQuality = 'original' | 'high' | 'medium';
 
 export type BranchScope = 'active' | 'all';
 
+export type MessageRoleFilter = 'all' | 'assistant' | 'user';
+
 export interface ExportSettings {
   formats: ExportFormat[];
   pdf: {
@@ -39,6 +41,9 @@ export interface ExportSettings {
   };
   advanced: {
     branchScope: BranchScope;
+    roleFilter?: MessageRoleFilter;
+    includedMessageIds?: string[];
+    excludedMessageIds?: string[];
     includeAttachments: boolean;
     includeSourceMetadata: boolean;
     chunkSizeMessages: number;

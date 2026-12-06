@@ -6,7 +6,7 @@ import type {
   Message,
 } from '../../core/models/conversation';
 import type { ExportSettings } from '../../core/models/settings';
-import { selectMessagesForBranchScope } from '../../core/branches/branch-builder';
+import { selectMessagesForExport } from '../../core/branches/branch-builder';
 import { cleanExtractedProseText, cleanTitleOrHeadingText } from '../../core/normalization/html-parser';
 import {
   extractConciseMessageTitleSnippet,
@@ -622,7 +622,7 @@ export function buildSingleDocumentTypst(options: {
   exportedMessageCount: number;
 } {
   const { conversation, settings, assetBinaries } = options;
-  const messages = selectMessagesForBranchScope(conversation, settings.advanced.branchScope);
+  const messages = selectMessagesForExport(conversation, settings.advanced);
 
   const shadowFiles = new Map<string, Uint8Array>();
   const shadowAssetPaths = new Map<string, string>();
@@ -667,6 +667,7 @@ export function buildChunkTypst(options: {
   messagesSlice: Message[];
   startMessageIndex: number;
   startPage: number;
+  totalMessageCount?: number;
   settings: ExportSettings['pdf'];
   assetBinaries?: Map<string, StoredAssetRecord>;
 }): {
@@ -674,8 +675,15 @@ export function buildChunkTypst(options: {
   shadowFiles: Map<string, Uint8Array>;
   headings: Array<{ messageId: string; title: string }>;
 } {
-  const { conversation, messagesSlice, startMessageIndex, startPage, settings, assetBinaries } =
-    options;
+  const {
+    conversation,
+    messagesSlice,
+    startMessageIndex,
+    startPage,
+    totalMessageCount,
+    settings,
+    assetBinaries,
+  } = options;
 
   const shadowFiles = new Map<string, Uint8Array>();
   const shadowAssetPaths = new Map<string, string>();
@@ -700,7 +708,7 @@ export function buildChunkTypst(options: {
     title: conversation.title,
     platform: conversation.platform,
     createdAt: conversation.createdAt,
-    messageCount: conversation.messages.length,
+    messageCount: totalMessageCount ?? conversation.messages.length,
     settings,
     startPage,
   });

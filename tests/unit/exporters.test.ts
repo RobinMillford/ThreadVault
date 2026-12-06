@@ -8,7 +8,10 @@ import { DEFAULT_EXPORT_SETTINGS, type ExportSettings } from '../../src/core/mod
 import { exportToHtml } from '../../src/exporters/html/html-exporter';
 import { exportToJsonString } from '../../src/exporters/json/json-exporter';
 import { exportToMarkdown } from '../../src/exporters/markdown/markdown-exporter';
+import { exportToPdf } from '../../src/exporters/pdf/pdf-exporter';
+import { LocalTypstEngine } from '../../src/exporters/pdf/typst-compiler';
 import { packageZipArchive } from '../../src/exporters/zip/zip-exporter';
+import { verifyExportOutputs } from '../../src/services/verification';
 import type { StoredAssetRecord } from '../../src/storage/database';
 import { sanitizeZipRelativePath } from '../../src/utils/path';
 import { SAMPLE_CHATGPT_JSON } from '../fixtures/sample-conversations';
@@ -261,5 +264,57 @@ describe('Markdown, HTML, JSON, and ZIP Exporters', () => {
     await reader.close();
     expect(zipNames).toContain('images/photo.png');
     expect(zipNames).not.toContain('images/photo_copy.png');
+  });
+
+  it('exports only selected messages (assistant-only or custom exclusions) cleanly across PDF, Markdown, HTML, JSON, and verification', async () => {
+    const [conv] = parseOfficialChatGptExport(SAMPLE_CHATGPT_JSON);
+    const filteredSettings: ExportSettings = {
+      ...DEFAULT_EXPORT_SETTINGS,
+      formats: ['pdf', 'markdown', 'html', 'json'],
+      advanced: {
+        ...DEFAULT_EXPORT_SETTINGS.advanced,
+        branchScope: 'active',
+        roleFilter: 'assistant',
+        excludedMessageIds: ['msg-2'],
+      },
+    };
+
+    const md = exportToMarkdown(conv!, filteredSettings);
+    const html = exportToHtml(conv!, filteredSettings);
+    const json = exportToJsonString(conv!, filteredSettings);
+    const pdf = await exportToPdf({
+      jobId: 'msg-filter-test',
+      conversation: conv!,
+      settings: filteredSettings,
+      engine: new LocalTypstEngine(),
+    });
+
+    expect(md.exportedMessageCount).toBe(1);
+    expect(html.exportedMessageCount).toBe(1);
+    expect(json.exportedMessageCount).toBe(1);
+    expect(pdf.exportedMessageCount).toBe(1);
+
+    const parsedJson = JSON.parse(json.json) as { messages: Array<{ id: string }>; assets: Array<{ id: string }> };
+    expect(parsedJson.messages.map((m) => m.id)).toEqual(['msg-4a']);
+    expect(parsedJson.assets.map((a) => a.id)).toEqual(['file-img-001']);
+    expect(md.markdown).not.toContain('Raft Overview');
+    expect(html.html).not.toContain('Raft Overview');
+
+    const verification = await verifyExportOutputs({
+      conversation: conv!,
+      settings: filteredSettings,
+      exportedCounts: {
+        pdf: pdf.exportedMessageCount,
+        markdown: md.exportedMessageCount,
+        html: html.exportedMessageCount,
+        json: json.exportedMessageCount,
+      },
+      pdfBytes: pdf.pdfBytes,
+      markdownText: md.markdown,
+      htmlText: html.html,
+      jsonText: json.json,
+    });
+
+    expect(verification.passed).toBe(true);
   });
 });
