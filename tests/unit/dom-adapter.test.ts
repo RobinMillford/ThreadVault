@@ -596,4 +596,80 @@ describe('ChatGPT DOM Adapter', () => {
     expect(scrollWrites).toBeLessThan(65);
     expect(currentTop).toBe(6000);
   });
+
+  it('captures button-wrapped images, contenteditable canvas turns, split assistant roleNodes, and bottom turns across virtualized sweeps', async () => {
+    const complexHtml = `
+      <html><head><title>Complex Modern Turns | ChatGPT</title></head><body>
+        <div id="scroller" class="overflow-y-auto">
+          <main id="main-root"></main>
+        </div>
+      </body></html>
+    `;
+    const doc = new DOMParser().parseFromString(complexHtml, 'text/html');
+    const scroller = doc.getElementById('scroller') as HTMLElement;
+    const main = doc.getElementById('main-root')!;
+
+    const renderRange = (top: number) => {
+      if (top < 700) {
+        main.innerHTML = `
+          <article data-testid="conversation-turn-1">
+            <div data-message-author-role="user" data-message-id="cx-1">
+              <button type="button"><img src="https://files.oaiusercontent.com/shot-1.png" alt="Screenshot" /></button>
+              <div class="whitespace-pre-wrap">show it like this</div>
+            </div>
+          </article>
+          <article data-testid="conversation-turn-2">
+            <div data-message-author-role="assistant" data-message-id="cx-2a">
+              <div class="markdown"></div>
+              <button type="button"><p>Code output summary</p></button>
+            </div>
+            <div data-message-author-role="assistant" data-message-id="cx-2b">
+              <div class="markdown"><p>Here is the structured answer based on your screenshot.</p></div>
+            </div>
+          </article>
+        `;
+      } else {
+        main.innerHTML = `
+          <article data-testid="conversation-turn-3">
+            <div data-message-author-role="user" data-message-id="cx-3">
+              <div class="whitespace-pre-wrap">Update the canvas draft</div>
+            </div>
+          </article>
+          <article data-testid="conversation-turn-4">
+            <div data-message-author-role="assistant" data-message-id="cx-4">
+              <div contenteditable="true" data-testid="canvas-preview">Draft preview</div>
+              <div class="markdown"><p>Got it. Updated your ELITE Research Lab entry.</p></div>
+            </div>
+          </article>
+        `;
+      }
+    };
+
+    let topPos = 1500;
+    Object.defineProperty(scroller, 'clientHeight', { value: 600, configurable: true });
+    // Note: scrollHeight is intentionally slightly smaller than initial top so maxTop (1400) < pos step overshoot edge case is exercised
+    Object.defineProperty(scroller, 'scrollHeight', { value: 2000, configurable: true });
+    Object.defineProperty(scroller, 'scrollTop', {
+      get: () => topPos,
+      set: (v: number) => {
+        topPos = v;
+        renderRange(topPos);
+      },
+      configurable: true,
+    });
+    renderRange(topPos);
+
+    const conv = await extractConversationFromDocument(doc, 'https://chatgpt.com/c/complex-1', {
+      autoScrollToLoad: true,
+      maxScrollSteps: 30,
+      scrollDelayMs: 0,
+    });
+
+    expect(conv.messages.map((m) => m.id)).toEqual(['cx-1', 'cx-2a', 'cx-2b', 'cx-3', 'cx-4']);
+    expect(conv.messages[0]?.blocks.some((b) => b.type === 'image')).toBe(true);
+    expect(conv.messages[1]?.rawText).toContain('Code output summary');
+    expect(conv.messages[2]?.rawText).toContain('structured answer');
+    expect(conv.messages[4]?.rawText).toContain('Updated your ELITE Research Lab entry');
+    expect(conv.extraction?.completeness).toBe('complete');
+  });
 });

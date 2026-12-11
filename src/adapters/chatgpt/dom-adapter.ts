@@ -125,8 +125,23 @@ function findMainRoot(doc: Document): Element | null {
 }
 
 function isIgnoredChromeContainer(el: Element): boolean {
-  if (el.closest('form, nav, header, footer, aside, [role="navigation"]')) return true;
-  if (el.querySelector('textarea, [contenteditable="true"]')) return true;
+  if (el.closest('nav, aside, [role="navigation"], [data-testid="composer-background"], #composer-background')) {
+    return true;
+  }
+  if (el.matches('form, header, footer')) return true;
+  const enclosingForm = el.closest('form');
+  if (
+    enclosingForm &&
+    enclosingForm.querySelector('#prompt-textarea, [data-testid="composer-text-input"], textarea')
+  ) {
+    return true;
+  }
+  if (
+    el.matches('#prompt-textarea, [data-testid="composer-text-input"]') ||
+    Boolean(el.querySelector('#prompt-textarea, [data-testid="composer-text-input"]'))
+  ) {
+    return true;
+  }
   return false;
 }
 
@@ -303,16 +318,18 @@ function extractTurnsFromDom(doc: Document): {
     ),
   );
 
-  // Also check bare <article> elements inside <main> that are not wrapped by conversation-turn-* or role nodes
+  // Also check bare <article> and [data-message-id] / [data-turn-id] elements inside <main>
   const extraArticleEls = filterOutNestedElements(
-    Array.from(searchScope.querySelectorAll('article')).filter((el) => {
+    Array.from(searchScope.querySelectorAll('article, [data-message-id], [data-turn-id]')).filter((el) => {
       if (isIgnoredChromeContainer(el)) return false;
       const text = (el.textContent ?? '').trim();
-      if (!text) return false;
+      if (!text && !el.querySelector('img')) return false;
       return Boolean(
-        el.querySelector(
-          '.markdown, [data-testid="message-text"], .whitespace-pre-wrap, [data-message-id], p, pre, ul, ol, table',
-        ),
+        el.hasAttribute('data-message-id') ||
+          el.hasAttribute('data-turn-id') ||
+          el.querySelector(
+            '.markdown, [data-testid="message-text"], .whitespace-pre-wrap, [data-message-id], p, pre, ul, ol, table',
+          ),
       );
     }),
   );
@@ -364,11 +381,10 @@ function extractTurnsFromDom(doc: Document): {
           timestamp: ts,
         });
       } else if (roleNodes.length > 1) {
-        for (const rn of roleNodes) {
+        roleNodes.forEach((rn, subIdx) => {
           const { role, authorRole } = inferRoleFromElement(rn, 'other');
           const msgId =
             rn.getAttribute('data-message-id') ??
-            wrapper.getAttribute('data-message-id') ??
             undefined;
           const modelSlug = rn.getAttribute('data-message-model-slug') ?? undefined;
           const ts =
@@ -378,13 +394,14 @@ function extractTurnsFromDom(doc: Document): {
           turns.push({
             element: rn,
             turnIndex,
+            testId: testId ? `${testId}#sub-${subIdx}` : undefined,
             messageId: msgId,
             role,
             authorRole,
             modelSlug,
             timestamp: ts,
           });
-        }
+        });
       } else {
         const { role, authorRole } = inferRoleFromElement(wrapper, turns.length % 2 === 0 ? 'user' : 'assistant');
         turns.push({
@@ -639,6 +656,9 @@ function syncAndFilterImages(liveRoot: Element, cloneRoot: Element, baseUrl: str
 }
 
 function stripUiAndMapChrome(clone: Element): void {
+  const richContentSelector =
+    'img[src], .markdown, [data-testid="message-text"], p, pre, table, ul, ol, h1, h2, h3, h4, figure, blockquote, [data-testid*="artifact"], [data-testid*="canvas"]';
+
   // 1. Remove explicit interactive chrome, tooltips, action controls, canvas, Mapbox UI
   for (const ui of Array.from(
     clone.querySelectorAll(
@@ -664,6 +684,24 @@ function stripUiAndMapChrome(clone: Element): void {
       ].join(', '),
     ),
   )) {
+    // Preserve uploaded user screenshots, assistant chart/image buttons, or Canvas cards wrapped in <button>
+    if (ui.tagName.toLowerCase() === 'button') {
+      if (ui.querySelector(richContentSelector)) {
+        const frag = clone.ownerDocument.createDocumentFragment();
+        while (ui.firstChild) frag.appendChild(ui.firstChild);
+        ui.replaceWith(frag);
+        continue;
+      }
+      ui.remove();
+      continue;
+    }
+    // Never wipe an entire turn/prose block inside decorative/feedback/branch selectors
+    if (
+      ui.matches('[data-testid*="branch"], [data-testid*="feedback"], [data-testid*="action-button"]') &&
+      ui.querySelector('.markdown, [data-message-author-role], pre, table, p')
+    ) {
+      continue;
+    }
     ui.remove();
   }
 
@@ -674,11 +712,13 @@ function stripUiAndMapChrome(clone: Element): void {
     }
   }
 
-  // 3. Remove decorative [aria-hidden="true"] elements outside KaTeX math blocks
+  // 3. Remove small decorative [aria-hidden="true"] elements outside KaTeX and rich prose blocks
   for (const hidden of Array.from(clone.querySelectorAll('[aria-hidden="true"]'))) {
     if (
       !hidden.closest('.katex, .katex-display') &&
-      !hidden.querySelector('.katex, .katex-display, annotation[encoding="application/x-tex"]')
+      !hidden.querySelector('.katex, .katex-display, annotation[encoding="application/x-tex"]') &&
+      !hidden.querySelector(richContentSelector) &&
+      (hidden.textContent?.trim().length ?? 0) <= 120
     ) {
       hidden.remove();
     }
@@ -977,6 +1017,12 @@ function extractDomMessageBody(
     Array.from(
       clone.querySelectorAll('.markdown, [data-testid="message-text"], .whitespace-pre-wrap'),
     ),
+  ).filter(
+    (el) =>
+      (el.textContent?.trim().length ?? 0) > 0 ||
+      Boolean(
+        el.querySelector('img[src], pre, table, ul, ol, math, .tv-katex-display, .tv-katex-inline'),
+      ),
   );
 
   const blocks: ContentBlock[] = [];
@@ -1008,38 +1054,46 @@ function extractDomMessageBody(
 
   blocks.push(...preBodyImageBlocks);
 
-  for (const root of bodyRoots) {
-    const hasRichHtml = Boolean(
-      root.querySelector(
-        'pre, table, ul, ol, h1, h2, h3, h4, h5, h6, blockquote, strong, b, em, i, code, a',
-      ),
-    );
-    const cleanHtml = sanitizeHtmlString(root.innerHTML);
-    const parsedDoc = new DOMParser().parseFromString(cleanHtml, 'text/html');
+  const parseRootsIntoBlocks = (roots: Element[]) => {
+    for (const root of roots) {
+      const hasRichHtml = Boolean(
+        root.querySelector(
+          'pre, table, ul, ol, h1, h2, h3, h4, h5, h6, blockquote, strong, b, em, i, code, a',
+        ),
+      );
+      const cleanHtml = sanitizeHtmlString(root.innerHTML);
+      const parsedDoc = new DOMParser().parseFromString(cleanHtml, 'text/html');
 
-    if (role === 'user' && !hasRichHtml) {
-      const userMd = domBodyToUserMarkdownText(parsedDoc.body);
-      if (userMd && !isMapOrUiNoiseText(userMd)) {
-        const mdBlocks = parseMarkdownToBlocks(userMd);
-        if (mdBlocks.length > 0) {
-          blocks.push(...mdBlocks);
-          continue;
+      if (role === 'user' && !hasRichHtml) {
+        const userMd = domBodyToUserMarkdownText(parsedDoc.body);
+        if (userMd && !isMapOrUiNoiseText(userMd)) {
+          const mdBlocks = parseMarkdownToBlocks(userMd);
+          if (mdBlocks.length > 0) {
+            blocks.push(...mdBlocks);
+            continue;
+          }
+        }
+      }
+
+      const parsedBlocks = parseElementChildrenToBlocks(parsedDoc.body);
+      if (parsedBlocks.length > 0) {
+        blocks.push(...parsedBlocks);
+      } else {
+        const cleanedText = cleanExtractedProseText(parsedDoc.body.textContent ?? '').trim();
+        if (cleanedText && !isMapOrUiNoiseText(cleanedText)) {
+          blocks.push({
+            type: 'paragraph',
+            inlines: [{ type: 'text', text: cleanedText }],
+          });
         }
       }
     }
+  };
 
-    const parsedBlocks = parseElementChildrenToBlocks(parsedDoc.body);
-    if (parsedBlocks.length > 0) {
-      blocks.push(...parsedBlocks);
-    } else {
-      const cleanedText = cleanExtractedProseText(parsedDoc.body.textContent ?? '').trim();
-      if (cleanedText && !isMapOrUiNoiseText(cleanedText)) {
-        blocks.push({
-          type: 'paragraph',
-          inlines: [{ type: 'text', text: cleanedText }],
-        });
-      }
-    }
+  parseRootsIntoBlocks(bodyRoots);
+  // Fallback to full clone body if matched sub-containers yielded 0 content blocks
+  if (blocks.length === 0 && bodyRoots[0] !== clone) {
+    parseRootsIntoBlocks([clone]);
   }
 
   blocks.push(...postBodyImageBlocks);
@@ -1062,7 +1116,12 @@ function extractDomMessageBody(
 
 function detectDomCompleteness(
   doc: Document,
-  turns: Array<Pick<AdapterTurnElement, 'turnIndex'>>,
+  turns: Array<{
+    turnIndex?: number;
+    role?: MessageRole;
+    blocks?: ContentBlock[];
+    images?: Array<{ src: string }>;
+  }>,
   scrollContainer: HTMLElement | null,
   isHeuristicFallback: boolean,
   scrollStats?: {
@@ -1170,8 +1229,30 @@ function detectDomCompleteness(
     );
   }
 
+  const emptyTurnCount = turns.filter(
+    (t) => Array.isArray(t.blocks) && t.blocks.length === 0 && (t.images?.length ?? 0) === 0,
+  ).length;
+  if (emptyTurnCount > 0) {
+    warnings.push(
+      `${emptyTurnCount} extracted turn(s) had empty DOM content (collapsed tool/reasoning card or unhydrated DOM).`,
+    );
+  }
+
+  let consecutiveUserTurns = 0;
+  for (let i = 1; i < turns.length; i++) {
+    if (turns[i]?.role === 'user' && turns[i - 1]?.role === 'user') {
+      consecutiveUserTurns++;
+    }
+  }
+  if (consecutiveUserTurns > 0) {
+    warnings.push(
+      `Detected ${consecutiveUserTurns} consecutive user turn(s) without an intervening assistant response; verify no assistant reply was still virtualized.`,
+    );
+  }
+
   const isPartial =
     missingEstimate > 0 ||
+    emptyTurnCount > 0 ||
     hasLoadingSpinner ||
     truncatedControls.length > 0 ||
     Boolean(scrollStats?.hitScrollLimit) ||
@@ -1320,9 +1401,13 @@ export async function extractConversationFromDocument(
     turn: AdapterTurnElement,
     bodyTextSig: string,
     plainLength: number,
+    imageCount: number,
   ): string | undefined => {
     const byEl = keyByElement.get(turn.element);
     if (byEl && recordByKey.has(byEl)) return byEl;
+
+    const hasDistinctMessageIdConflict = (rec: AccumulatedTurnRecord): boolean =>
+      Boolean(turn.messageId && rec.messageId && rec.messageId !== turn.messageId);
 
     if (turn.messageId) {
       const existing = accumulated.find((rec) => rec.messageId === turn.messageId);
@@ -1331,19 +1416,31 @@ export async function extractConversationFromDocument(
 
     if (turn.testId) {
       const existing = accumulated.find(
-        (rec) => rec.testId === turn.testId && rec.role === turn.role,
+        (rec) =>
+          rec.testId === turn.testId &&
+          rec.role === turn.role &&
+          !hasDistinctMessageIdConflict(rec),
       );
       if (existing) return existing.key;
     }
 
     if (turn.turnIndex !== undefined) {
       const existing = accumulated.find(
-        (rec) => rec.turnIndex === turn.turnIndex && rec.role === turn.role,
+        (rec) =>
+          rec.turnIndex === turn.turnIndex &&
+          rec.role === turn.role &&
+          (!turn.testId || !rec.testId || rec.testId === turn.testId) &&
+          !hasDistinctMessageIdConflict(rec),
       );
       if (existing) return existing.key;
     }
 
+    if (plainLength === 0 && imageCount === 0) {
+      return undefined;
+    }
+
     const sigMatch = accumulated.find((rec) => {
+      if (hasDistinctMessageIdConflict(rec)) return false;
       if (rec.textSignature !== bodyTextSig) return false;
       if (!doc.contains(rec.element)) return true;
       // Avoid collapsing two genuinely distinct ultra-short user messages (e.g. "Yes" / "Yes")
@@ -1370,7 +1467,7 @@ export async function extractConversationFromDocument(
       const existingElKey = keyByElement.get(turn.element);
       if (existingElKey) {
         const existingRec = recordByKey.get(existingElKey);
-        if (existingRec && existingRec.sourceLength === sourceLen) {
+        if (existingRec && existingRec.sourceLength === sourceLen && existingRec.blocks.length > 0) {
           if (!snapKeys.includes(existingElKey)) snapKeys.push(existingElKey);
           continue;
         }
@@ -1380,15 +1477,16 @@ export async function extractConversationFromDocument(
       const plain = blocksToPlainText(blocks);
       const plainLen = plain.replace(/\s+/g, ' ').trim().length;
       const textSig = buildContentSignature(turn.role, plain, images.length);
-      const matchedKey = existingElKey ?? findExistingKeyForTurn(turn, textSig, plainLen);
+      const matchedKey = existingElKey ?? findExistingKeyForTurn(turn, textSig, plainLen, images.length);
 
       if (matchedKey && recordByKey.has(matchedKey)) {
         const rec = recordByKey.get(matchedKey)!;
+        const wouldEraseWithEmpty = blocks.length === 0 && rec.blocks.length > 0;
         const stillMountedDuplicate =
           rec.element !== turn.element &&
           doc.contains(rec.element) &&
-          sourceLen <= rec.sourceLength;
-        if (!stillMountedDuplicate) {
+          (wouldEraseWithEmpty || (rec.blocks.length > 0 && sourceLen <= rec.sourceLength));
+        if (!stillMountedDuplicate && !wouldEraseWithEmpty) {
           rec.element = turn.element;
           rec.turnIndex = rec.turnIndex ?? turn.turnIndex;
           rec.testId = rec.testId ?? turn.testId;
@@ -1475,9 +1573,9 @@ export async function extractConversationFromDocument(
 
   if (options.autoScrollToLoad && primaryScroll && primaryScroll.scrollHeight > primaryScroll.clientHeight + 20) {
     didAutoScroll = true;
-    const maxSteps = Math.max(1, options.maxScrollSteps ?? 80);
-    const delayMs = options.scrollDelayMs ?? 250;
-    const maxDurationMs = options.maxScrollDurationMs ?? 20_000;
+    const maxSteps = Math.max(1, options.maxScrollSteps ?? 160);
+    const delayMs = options.scrollDelayMs ?? 150;
+    const maxDurationMs = options.maxScrollDurationMs ?? 45_000;
     const startTime = Date.now();
     const originalScrollTop = primaryScroll.scrollTop;
     const prevOverflowAnchor = primaryScroll.style.overflowAnchor;
@@ -1485,9 +1583,51 @@ export async function extractConversationFromDocument(
     const docEl = doc.documentElement;
     const prevDocScrollBehavior = docEl?.style.scrollBehavior ?? '';
     let stepsUsed = 0;
-    let pos = 0;
+    let lastScannedDownTop = -1;
 
     const hasTimedOut = () => Date.now() - startTime >= maxDurationMs;
+
+    const waitForScrollDomSettle = async () => {
+      if (delayMs <= 0) return;
+      let lastMutationAt = 0;
+      let sawMutation = false;
+      let observer: MutationObserver | undefined;
+      try {
+        if (typeof MutationObserver !== 'undefined') {
+          observer = new MutationObserver(() => {
+            sawMutation = true;
+            lastMutationAt = Date.now();
+          });
+          observer.observe(primaryScroll, {
+            childList: true,
+            subtree: true,
+            characterData: true,
+          });
+        }
+      } catch {
+        observer = undefined;
+      }
+
+      try {
+        const minWait = Math.min(delayMs, 90);
+        await new Promise((r) => setTimeout(r, minWait));
+        if (!observer) {
+          if (delayMs > minWait) {
+            await new Promise((r) => setTimeout(r, delayMs - minWait));
+          }
+          return;
+        }
+        const waitStartedAt = Date.now();
+        const maxSettleWait = Math.max(delayMs * 3, 550);
+        while (sawMutation && Date.now() - waitStartedAt < maxSettleWait) {
+          const quietElapsed = Date.now() - lastMutationAt;
+          if (quietElapsed >= 110) break;
+          await new Promise((r) => setTimeout(r, 45));
+        }
+      } finally {
+        observer?.disconnect();
+      }
+    };
 
     const triggerScrollAndSettle = async (targetTop: number) => {
       try {
@@ -1507,9 +1647,7 @@ export async function extractConversationFromDocument(
       } catch {
         // Ignore if mocked environment forbids Event
       }
-      if (delayMs > 0) {
-        await new Promise((r) => setTimeout(r, delayMs));
-      }
+      await waitForScrollDomSettle();
       collectDomSnapshot();
     };
 
@@ -1523,16 +1661,14 @@ export async function extractConversationFromDocument(
         // Ignore style errors in restricted/mocked environments
       }
 
-      // Phase 1: Walk monotonically upward toward 0 using a local cursor so ChatGPT scroll-rebounds
-      // back to the end can never restart the loop or pin us in the middle.
+      // Phase 1: Reach top (0) swiftly so older lazy-loaded history renders without wasting the sweep budget
       if (originalScrollTop > 0) {
-        const phase1MaxSteps = Math.max(1, Math.floor(maxSteps * 0.45));
+        const phase1MaxSteps = maxSteps < 8 ? maxSteps : Math.max(4, Math.min(18, Math.floor(maxSteps * 0.2)));
         const viewport = primaryScroll.clientHeight > 100 ? primaryScroll.clientHeight : 800;
-        const baseStepUp = Math.max(300, Math.floor(viewport * 0.85));
-        const scaledStepUp =
-          phase1MaxSteps >= 8
-            ? Math.max(baseStepUp, Math.ceil(originalScrollTop / Math.max(1, phase1MaxSteps - 4)))
-            : baseStepUp;
+        const hopUp =
+          maxSteps < 8
+            ? Math.max(300, Math.floor(viewport * 0.85))
+            : Math.max(viewport * 2, Math.ceil(originalScrollTop / 4));
 
         let cursorTop = originalScrollTop;
         let zeroRounds = 0;
@@ -1542,7 +1678,7 @@ export async function extractConversationFromDocument(
         let prevHeight = primaryScroll.scrollHeight;
 
         while (stepsUsed < phase1MaxSteps && !hasTimedOut()) {
-          cursorTop = cursorTop > scaledStepUp ? cursorTop - scaledStepUp : 0;
+          cursorTop = cursorTop > hopUp ? cursorTop - hopUp : 0;
           stepsUsed++;
           await triggerScrollAndSettle(cursorTop);
 
@@ -1559,7 +1695,11 @@ export async function extractConversationFromDocument(
             zeroRounds = countGrew ? 0 : zeroRounds + 1;
             if (zeroRounds >= 2) break;
           } else {
-            if (!grew && Math.abs(primaryScroll.scrollTop - prevObservedTop) < 5 && primaryScroll.scrollTop > cursorTop + scaledStepUp) {
+            if (
+              !grew &&
+              Math.abs(primaryScroll.scrollTop - prevObservedTop) < 5 &&
+              primaryScroll.scrollTop > cursorTop + hopUp
+            ) {
               noProgressAtNonZero++;
               if (noProgressAtNonZero >= 4) break;
             } else {
@@ -1570,37 +1710,43 @@ export async function extractConversationFromDocument(
         }
       }
 
-      // Phase 2: Sweep strictly top-to-bottom across scrollHeight so virtualized middle/lower turns mount cleanly
+      // Phase 2: Sweep overlappingly top-to-bottom across the full height, ALWAYS visiting the true bottom maxTop
       const viewport = primaryScroll.clientHeight > 100 ? primaryScroll.clientHeight : 800;
-      const baseStepDown = Math.max(240, Math.floor(viewport * 0.75));
-      const remainingSteps = Math.max(1, maxSteps - stepsUsed - 1);
+      const baseStepDown = Math.max(220, Math.floor(viewport * 0.65));
+      const remainingSteps = Math.max(1, maxSteps - stepsUsed - 2);
       const initialMaxTop = Math.max(0, primaryScroll.scrollHeight - primaryScroll.clientHeight);
       const stepDown =
         maxSteps >= 16
           ? Math.max(baseStepDown, Math.ceil(initialMaxTop / remainingSteps))
           : baseStepDown;
 
+      let pos = 0;
       let stuckZeroCount = 0;
       let prevAccPhase2 = accumulated.length;
       while (stepsUsed < maxSteps && !hasTimedOut()) {
         const maxTop = Math.max(0, primaryScroll.scrollHeight - primaryScroll.clientHeight);
-        if (pos > maxTop) break;
+        const targetTop = Math.min(pos, maxTop);
         stepsUsed++;
-        await triggerScrollAndSettle(Math.min(pos, maxTop));
-        if (pos >= maxTop) break;
+        await triggerScrollAndSettle(targetTop);
+        lastScannedDownTop = targetTop;
 
-        if (pos > 0 && primaryScroll.scrollTop <= 5 && accumulated.length === prevAccPhase2) {
+        const updatedMaxTop = Math.max(0, primaryScroll.scrollHeight - primaryScroll.clientHeight);
+        if (targetTop >= updatedMaxTop - 2) {
+          break;
+        }
+
+        if (targetTop > 0 && primaryScroll.scrollTop <= 5 && accumulated.length === prevAccPhase2) {
           stuckZeroCount++;
           if (stuckZeroCount >= 4) break;
         } else {
           stuckZeroCount = 0;
         }
         prevAccPhase2 = accumulated.length;
-        pos += stepDown;
+        pos = targetTop + stepDown;
       }
 
       const finalMaxTop = Math.max(0, primaryScroll.scrollHeight - primaryScroll.clientHeight);
-      if ((stepsUsed >= maxSteps || hasTimedOut()) && pos < finalMaxTop) {
+      if ((stepsUsed >= maxSteps || hasTimedOut()) && lastScannedDownTop < finalMaxTop - 2) {
         hitScrollLimit = true;
       }
     } finally {
@@ -1617,6 +1763,8 @@ export async function extractConversationFromDocument(
       } catch {
         // Ignore read-only scrollTop mocks
       }
+      // Capture one last snapshot back at original scroll position
+      collectDomSnapshot();
     }
   }
 
