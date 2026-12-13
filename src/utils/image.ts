@@ -210,3 +210,107 @@ export function isFaviconOrTinyUiImage(input: UiImageCheckInput): boolean {
 
   return false;
 }
+
+function isLightCssColor(rawColor: string): boolean {
+  const c = rawColor.trim().toLowerCase();
+  if (!c) return false;
+  if (c === 'white') return true;
+  const rgbMatch = c.match(/^rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)/i);
+  if (rgbMatch) {
+    const r = Number(rgbMatch[1]);
+    const g = Number(rgbMatch[2]);
+    const b = Number(rgbMatch[3]);
+    const lum = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+    return lum > 0.65;
+  }
+  const hexMatch = c.match(/^#([0-9a-f]{3}|[0-9a-f]{6})$/i);
+  if (hexMatch) {
+    const hex = hexMatch[1]!;
+    const full =
+      hex.length === 3
+        ? `${hex[0]}${hex[0]}${hex[1]}${hex[1]}${hex[2]}${hex[2]}`
+        : hex;
+    const r = parseInt(full.slice(0, 2), 16);
+    const g = parseInt(full.slice(2, 4), 16);
+    const b = parseInt(full.slice(4, 6), 16);
+    const lum = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+    return lum > 0.65;
+  }
+  return false;
+}
+
+export function extractSvgDimensions(svgMarkup: string): { width: number; height: number } {
+  const openTag = svgMarkup.match(/<svg\b[^>]*>/i)?.[0] ?? '';
+  const viewBoxMatch = openTag.match(/\bviewBox\s*=\s*["']\s*[-\d.]+\s+[-\d.]+\s+([\d.]+)\s+([\d.]+)\s*["']/i);
+  const wAttrMatch = openTag.match(/\bwidth\s*=\s*["']\s*([\d.]+)(?:px)?\s*["']/i);
+  const hAttrMatch = openTag.match(/\bheight\s*=\s*["']\s*([\d.]+)(?:px)?\s*["']/i);
+
+  const vw = viewBoxMatch ? Number(viewBoxMatch[1]) : 0;
+  const vh = viewBoxMatch ? Number(viewBoxMatch[2]) : 0;
+  const aw = wAttrMatch ? Number(wAttrMatch[1]) : 0;
+  const ah = hAttrMatch ? Number(hAttrMatch[1]) : 0;
+
+  const width = aw > 0 ? aw : vw > 0 ? vw : 640;
+  const height = ah > 0 ? ah : vh > 0 ? vh : 400;
+  return { width, height };
+}
+
+/**
+ * Normalizes ChatGPT SVG diagrams for reliable embedding onto white PDF pages:
+ * - ensures `xmlns="http://www.w3.org/2000/svg"` and explicit numeric width/height when missing
+ * - converts dark-mode light `color: rgb(...)` / `currentColor` text to readable dark slate `#0f172a`
+ * - ensures cross-platform font fallback alongside Apple/system CSS font stacks
+ */
+export function normalizeSvgForPdf(bytes: Uint8Array): Uint8Array {
+  const raw = new TextDecoder().decode(bytes);
+  const openMatch = raw.match(/<svg\b[^>]*>/i);
+  if (!openMatch) return bytes;
+
+  let openTag = openMatch[0];
+  if (!/\bxmlns\s*=/i.test(openTag)) {
+    openTag = openTag.replace(/^<svg\b/i, '<svg xmlns="http://www.w3.org/2000/svg"');
+  }
+
+  const dims = extractSvgDimensions(openTag);
+  if (!/\bwidth\s*=\s*["']\s*[\d.]+(?:px)?\s*["']/i.test(openTag)) {
+    if (/\bwidth\s*=/i.test(openTag)) {
+      openTag = openTag.replace(/\bwidth\s*=\s*["'][^"']*["']/i, `width="${dims.width}"`);
+    } else {
+      openTag = openTag.replace(/^<svg\b/i, `<svg width="${dims.width}"`);
+    }
+  }
+  if (!/\bheight\s*=\s*["']\s*[\d.]+(?:px)?\s*["']/i.test(openTag)) {
+    if (/\bheight\s*=/i.test(openTag)) {
+      openTag = openTag.replace(/\bheight\s*=\s*["'][^"']*["']/i, `height="${dims.height}"`);
+    } else {
+      openTag = openTag.replace(/^<svg\b/i, `<svg height="${dims.height}"`);
+    }
+  }
+
+  let updated = openTag + raw.slice(openMatch.index! + openMatch[0].length);
+  if (openMatch.index! > 0) {
+    updated = raw.slice(0, openMatch.index!) + updated;
+  }
+
+  // Detect whether SVG explicitly paints an opaque full-bleed dark backdrop rect
+  const hasOpaqueDarkBg = /<rect\b[^>]*width\s*=\s*["']100%["'][^>]*fill\s*=\s*["'](?:#0|#1|#2|rgb\(\s*[0-4]\d)/i.test(
+    updated,
+  ) && !/<rect\b[^>]*width\s*=\s*["']100%["'][^>]*opacity\s*=\s*["']\.?0?\.[0-4]/i.test(updated);
+
+  if (!hasOpaqueDarkBg) {
+    // Normalize light root color style (`color:rgb(237, 237, 237)`) and `currentColor` for white PDF paper
+    updated = updated.replace(
+      /(<svg\b[^>]*\bstyle\s*=\s*["'][^"']*?\bcolor\s*:\s*)([^;"']+)/gi,
+      (full, prefix: string, colorVal: string) =>
+        isLightCssColor(colorVal) ? `${prefix}#0f172a` : full,
+    );
+    updated = updated.replace(/\bcurrentColor\b/gi, '#0f172a');
+  }
+
+  updated = updated.replace(
+    /\bfont-family\s*=\s*["'][^"']*-apple-system[^"']*["']/gi,
+    'font-family="Open Sans, Arial, Helvetica, sans-serif"',
+  );
+
+  return new TextEncoder().encode(updated);
+}

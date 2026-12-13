@@ -1,11 +1,12 @@
 import 'fake-indexeddb/auto';
 import { describe, expect, it } from 'vitest';
-import { acquireConversationAssets } from '../../src/acquisition/asset-fetcher';
+import { acquireConversationAssets, parseDataUrl } from '../../src/acquisition/asset-fetcher';
 import { CONVERSATION_SCHEMA_VERSION, type Conversation } from '../../src/core/models/conversation';
 import { db } from '../../src/storage/database';
 import {
   detectImageFormatFromBytes,
   isFaviconOrTinyUiImage,
+  normalizeSvgForPdf,
   pickHighestResFromSrcset,
 } from '../../src/utils/image';
 
@@ -147,5 +148,60 @@ describe('Image Utilities & External Asset Acquisition', () => {
     expect(blockedAsset.status).toBe('error');
     expect(assetBinaries.has('img-html-error')).toBe(false);
     expect(warnings.some((w) => w.includes('not a recognized image format'))).toBe(true);
+  });
+
+  it('decodes data:image/svg+xml;charset=utf-8 diagrams, normalizes dark-mode colors for white PDFs, and acquires assets cleanly', async () => {
+    await db.conversations.clear();
+    await db.assets.clear();
+
+    const svgRaw = `<svg font-family="-apple-system-body, sans-serif" data-d-component="svg" viewBox="0 0 340 200" fill="currentColor" style="color:rgb(237, 237, 237)"><rect x="20" y="10" width="300" height="40" opacity=".13" stroke="#64748b"/><text x="170" y="34" font-size="11" fill="currentColor" text-anchor="middle">AgentOps Control Tower</text></svg>`;
+    const svgDataUrl = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svgRaw)}`;
+
+    const parsed = parseDataUrl(svgDataUrl);
+    expect(parsed).not.toBeNull();
+    expect(parsed!.mimeType).toBe('image/svg+xml');
+
+    const normalizedText = new TextDecoder().decode(normalizeSvgForPdf(parsed!.bytes));
+    expect(normalizedText).toContain('xmlns="http://www.w3.org/2000/svg"');
+    expect(normalizedText).toContain('width="340"');
+    expect(normalizedText).toContain('height="200"');
+    expect(normalizedText).toContain('#0f172a');
+    expect(normalizedText).not.toContain('currentColor');
+
+    const conv: Conversation = {
+      schemaVersion: CONVERSATION_SCHEMA_VERSION,
+      id: 'conv-svg-data-test',
+      platform: 'chatgpt',
+      title: 'SVG Diagram Test',
+      sourceMetadata: {},
+      messages: [
+        {
+          id: 'm1',
+          role: 'assistant',
+          blocks: [{ type: 'image', assetId: 'img-svg-1', src: svgDataUrl, alt: 'AgentOps Diagram' }],
+          citations: [],
+          attachments: ['img-svg-1'],
+          orderIndex: 0,
+          metadata: {},
+        },
+      ],
+      branches: [],
+      assets: [
+        {
+          id: 'img-svg-1',
+          filename: 'diagram_1.svg',
+          mimeType: 'image/svg+xml',
+          size: 0,
+          kind: 'image',
+          sourceUrl: svgDataUrl,
+          status: 'available',
+        },
+      ],
+    };
+
+    const { assetBinaries, warnings } = await acquireConversationAssets(conv, { includeImages: true });
+    expect(warnings).toHaveLength(0);
+    expect(conv.assets[0]?.status).toBe('available');
+    expect(assetBinaries.get('img-svg-1')?.bytes.byteLength).toBeGreaterThan(50);
   });
 });

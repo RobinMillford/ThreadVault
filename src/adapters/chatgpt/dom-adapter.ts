@@ -956,6 +956,85 @@ function domBodyToUserMarkdownText(body: HTMLElement): string {
     .trim();
 }
 
+function isDiagramSvgElement(svg: Element, liveSvg?: Element): boolean {
+  if (
+    svg.closest(
+      '.katex, .katex-display, math, [role="toolbar"], .mapboxgl-control-container, [data-testid*="turn-action"], [data-testid*="icon"]',
+    )
+  ) {
+    return false;
+  }
+  const btnAncestor = svg.closest('button');
+  if (btnAncestor && !svg.matches('[data-d-component="svg"], [role="img"], .mermaid')) {
+    return false;
+  }
+  if (svg.matches('[data-d-component="svg"], [role="img"], .mermaid')) {
+    return true;
+  }
+  if (svg.closest('a[href]')) return false;
+
+  const shapeCount = svg.querySelectorAll(
+    'path, rect, circle, ellipse, polygon, polyline, line, text',
+  ).length;
+  if (shapeCount < 3) return false;
+
+  const vb = svg.getAttribute('viewBox') ?? '';
+  const vbMatch = vb.match(/[-\d.]+\s+[-\d.]+\s+([\d.]+)\s+([\d.]+)/);
+  const vbW = vbMatch ? Number(vbMatch[1]) : 0;
+  const attrW = Number(svg.getAttribute('width') ?? 0);
+  let rectW: number;
+  try {
+    rectW = liveSvg ? liveSvg.getBoundingClientRect().width : 0;
+  } catch {
+    rectW = 0;
+  }
+  return Math.max(vbW, attrW, rectW) >= 80;
+}
+
+function convertInlineDiagramSvgsToImg(liveRoot: Element, cloneRoot: Element): void {
+  const liveSvgs = Array.from(liveRoot.querySelectorAll('svg'));
+  const cloneSvgs = Array.from(cloneRoot.querySelectorAll('svg'));
+  const doc = cloneRoot.ownerDocument;
+  if (!doc) return;
+
+  for (let i = 0; i < cloneSvgs.length; i++) {
+    const cloneSvg = cloneSvgs[i]!;
+    const liveSvg = liveSvgs[i];
+    if (!isDiagramSvgElement(cloneSvg, liveSvg)) continue;
+
+    if (!cloneSvg.getAttribute('xmlns')) {
+      cloneSvg.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
+    }
+    try {
+      const rect = liveSvg?.getBoundingClientRect();
+      if (rect && rect.width >= 60 && rect.height >= 40) {
+        if (!cloneSvg.getAttribute('width') || cloneSvg.getAttribute('width')?.endsWith('%')) {
+          cloneSvg.setAttribute('width', String(Math.round(rect.width)));
+        }
+        if (!cloneSvg.getAttribute('height') || cloneSvg.getAttribute('height')?.endsWith('%')) {
+          cloneSvg.setAttribute('height', String(Math.round(rect.height)));
+        }
+      }
+    } catch {
+      // Ignore layout queries in non-layout environments
+    }
+
+    let xml: string;
+    try {
+      xml = typeof XMLSerializer !== 'undefined' ? new XMLSerializer().serializeToString(cloneSvg) : cloneSvg.outerHTML;
+    } catch {
+      xml = cloneSvg.outerHTML;
+    }
+    if (!xml || !xml.includes('<svg')) continue;
+
+    const img = doc.createElement('img');
+    img.setAttribute('src', `data:image/svg+xml;charset=utf-8,${encodeURIComponent(xml)}`);
+    const ariaLabel = cloneSvg.getAttribute('aria-label')?.trim();
+    img.setAttribute('alt', ariaLabel || 'Diagram');
+    cloneSvg.replaceWith(img);
+  }
+}
+
 function extractDomMessageBody(
   turnEl: Element,
   baseUrl: string,
@@ -992,6 +1071,7 @@ function extractDomMessageBody(
   const clone = turnEl.cloneNode(true) as Element;
 
   syncAndFilterImages(turnEl, clone, baseUrl);
+  convertInlineDiagramSvgsToImg(turnEl, clone);
   replaceKatexWithLatexPlaceholders(clone);
   stripUiAndMapChrome(clone);
 

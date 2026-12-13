@@ -672,4 +672,31 @@ describe('ChatGPT DOM Adapter', () => {
     expect(conv.messages[4]?.rawText).toContain('Updated your ELITE Research Lab entry');
     expect(conv.extraction?.completeness).toBe('complete');
   });
+
+  it('captures both data:image/svg+xml;charset=utf-8 diagrams and inline data-d-component="svg" diagrams', async () => {
+    const svgXml = `<svg data-d-component="svg" viewBox="0 0 340 200" fill="currentColor" style="color:rgb(237, 237, 237)"><rect x="10" y="10" width="320" height="50" opacity=".13" stroke="#64748b"/><text x="170" y="40" text-anchor="middle" fill="currentColor">AgentOps Control Tower</text></svg>`;
+    const dataSvgUri = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svgXml)}`;
+    const html = `
+      <html><head><title>SVG Diagrams | ChatGPT</title></head><body><main>
+        <div data-testid="conversation-turn-1" data-message-author-role="assistant" data-message-id="svg-m1">
+          <div class="markdown">
+            <p>Diagram via img:</p>
+            <img src="${dataSvgUri}" alt="Img Architecture Diagram" />
+            <p>Inline SVG diagram:</p>
+            ${svgXml}
+          </div>
+        </div>
+      </main></body></html>
+    `;
+    const doc = new DOMParser().parseFromString(html, 'text/html');
+    const conv = await extractConversationFromDocument(doc, 'https://chatgpt.com/c/svg-cap');
+
+    expect(conv.messages).toHaveLength(1);
+    const imgBlocks = conv.messages[0]?.blocks.filter((b) => b.type === 'image') ?? [];
+    expect(imgBlocks).toHaveLength(2);
+    expect(conv.assets).toHaveLength(2);
+    expect(conv.assets.every((a) => a.mimeType === 'image/svg+xml')).toBe(true);
+    expect(conv.assets[0]?.sourceUrl).toContain('data:image/svg+xml;charset=utf-8,');
+    expect(conv.assets[1]?.sourceUrl).toContain('data:image/svg+xml;charset=utf-8,');
+  });
 });

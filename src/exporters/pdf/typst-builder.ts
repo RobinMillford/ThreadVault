@@ -17,6 +17,7 @@ import {
   detectImageFormatFromBytes,
   isTypstSupportedImageMime,
   mimeToImageExt,
+  normalizeSvgForPdf,
   replaceFilenameExtension,
 } from '../../utils/image';
 import { isSafeHttpOrRelativeUrl, sanitizeFilename } from '../../utils/path';
@@ -64,11 +65,13 @@ function softWrapUrlDisplay(urlText: string): string {
 function formatExternalImageLabel(alt: string | undefined, src: string | undefined): string {
   if (alt && alt.trim()) return alt.trim();
   if (!src) return 'External image';
+  if (/^data:image\/svg\+xml/i.test(src)) return 'Inline SVG diagram';
+  if (/^data:image\//i.test(src)) return 'Inline image';
   try {
     const parsed = new URL(src);
     return `External image (${parsed.hostname.replace(/^www\./i, '')})`;
   } catch {
-    return src;
+    return src.length > 100 ? `${src.slice(0, 97)}…` : src;
   }
 }
 
@@ -341,9 +344,17 @@ function renderBlocksToTypst(
             `#block(inset: 6pt, stroke: 0.5pt + rgb("#cbd5e1"), fill: rgb("#f8fafc"), radius: 3pt)[Image: #link("${escapeTypstString(block.src)}")[${typstLiteral(label)}]]\n`,
           );
         } else {
-          const label = block.alt || block.src || block.assetId || 'image';
+          const fallbackLabel =
+            block.alt?.trim() ||
+            (/^data:image\/svg\+xml/i.test(block.src ?? '')
+              ? 'Inline SVG diagram'
+              : /^data:image\//i.test(block.src ?? '')
+                ? 'Inline image'
+                : block.src || block.assetId || 'image');
+          const safeLabel =
+            fallbackLabel.length > 100 ? `${fallbackLabel.slice(0, 97)}…` : fallbackLabel;
           out.push(
-            `#block(inset: 6pt, stroke: 0.5pt + rgb("#cbd5e1"), fill: rgb("#f8fafc"), radius: 3pt)[${typstLiteral(`[Image unavailable locally: ${label}]`)}]\n`,
+            `#block(inset: 6pt, stroke: 0.5pt + rgb("#cbd5e1"), fill: rgb("#f8fafc"), radius: 3pt)[${typstLiteral(`[Image unavailable locally: ${safeLabel}]`)}]\n`,
           );
         }
         break;
@@ -605,10 +616,11 @@ function registerShadowImageAsset(
   const sig = detectImageFormatFromBytes(bin.bytes);
   const effectiveMime = sig?.mimeType ?? bin.mimeType;
   if (!isTypstSupportedImageMime(effectiveMime)) return;
+  const finalBytes = effectiveMime === 'image/svg+xml' ? normalizeSvgForPdf(bin.bytes) : bin.bytes;
   const ext = sig?.ext ?? mimeToImageExt(effectiveMime) ?? 'png';
   const safeName = sanitizeFilename(replaceFilenameExtension(metaFilename || bin.filename, ext));
   const vPath = `/assets/${assetId}_${safeName}`;
-  shadowFiles.set(vPath, bin.bytes);
+  shadowFiles.set(vPath, finalBytes);
   shadowAssetPaths.set(assetId, vPath);
 }
 

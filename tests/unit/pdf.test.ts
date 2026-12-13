@@ -1,5 +1,7 @@
+import 'fake-indexeddb/auto';
 import { describe, expect, it } from 'vitest';
 import * as pdfjsLib from 'pdfjs-dist/legacy/build/pdf.mjs';
+import { acquireConversationAssets } from '../../src/acquisition/asset-fetcher';
 import { parseOfficialChatGptExport } from '../../src/adapters/official-import/chatgpt-json';
 import { DEFAULT_EXPORT_SETTINGS, type ExportSettings, type PdfTemplate } from '../../src/core/models/settings';
 import { exportToPdf } from '../../src/exporters/pdf/pdf-exporter';
@@ -438,5 +440,69 @@ describe('Typst PDF Engine & Chunked Assembler', () => {
     expect(page1Text).toContain('THREADVAULT CONVERSATION ARCHIVE');
     expect(page1Text).toContain('Table of Contents');
     expect(page1Text).not.toContain('overflowtoken99');
+  });
+
+  it('embeds data:image/svg+xml;charset=utf-8 ChatGPT dark-mode diagrams into Typst PDF without fallback warnings', async () => {
+    const svgRaw = `<svg font-family="-apple-system-body, ui-sans-serif, sans-serif" data-d-component="svg" viewBox="0 0 340 200" fill="currentColor" style="color:rgb(237, 237, 237)"><rect x="20" y="10" width="300" height="40" opacity=".13" stroke="#64748b"/><text x="170" y="34" font-size="11" font-weight="600" fill="currentColor" text-anchor="middle">User / Task Request</text><rect x="20" y="70" width="300" height="45" opacity=".12" stroke="#8b5cf6"/><text x="170" y="96" font-size="12" font-weight="600" fill="currentColor" text-anchor="middle">AgentOps Control Tower</text></svg>`;
+    const svgDataUrl = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svgRaw)}`;
+    const baseConv = parseOfficialChatGptExport(SAMPLE_CHATGPT_JSON)[0]!;
+    const conv = {
+      ...baseConv,
+      id: 'pdf-svg-diagram-test',
+      title: 'AgentOps Architecture',
+      activeBranchId: undefined,
+      branches: [],
+      messages: [
+        {
+          id: 'm1',
+          orderIndex: 0,
+          role: 'assistant' as const,
+          authorRole: 'assistant',
+          blocks: [
+            { type: 'image' as const, assetId: 'svg-diag-1', src: svgDataUrl, alt: 'AgentOps Diagram' },
+          ],
+          citations: [],
+          attachments: ['svg-diag-1'],
+          metadata: {},
+        },
+      ],
+      assets: [
+        {
+          id: 'svg-diag-1',
+          filename: 'image_1.svg',
+          mimeType: 'image/svg+xml',
+          size: 0,
+          kind: 'image' as const,
+          sourceUrl: svgDataUrl,
+          status: 'available' as const,
+        },
+      ],
+    };
+
+    const { assetBinaries, warnings } = await acquireConversationAssets(conv, { includeImages: true });
+    expect(warnings).toHaveLength(0);
+
+    const res = await exportToPdf({
+      jobId: 'svg-embed-pdf-test',
+      conversation: conv,
+      settings: DEFAULT_EXPORT_SETTINGS,
+      assetBinaries,
+      engine: sharedEngine,
+    });
+
+    expect(res.pdfBytes.byteLength).toBeGreaterThan(2000);
+    const loadingTask = pdfjsLib.getDocument({ data: new Uint8Array(res.pdfBytes), verbosity: 0 });
+    const pdf = await loadingTask.promise;
+    let allText = '';
+    for (let p = 1; p <= pdf.numPages; p++) {
+      const page = await pdf.getPage(p);
+      const tc = await page.getTextContent();
+      allText += tc.items.map((it) => ('str' in it ? it.str : '')).join(' ') + '\n';
+    }
+    await loadingTask.destroy();
+
+    expect(allText).not.toContain('Image unavailable locally');
+    expect(allText).not.toContain('data:image/svg+xml');
+    expect(allText).toContain('AgentOps Control Tower');
   });
 });
