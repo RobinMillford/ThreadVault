@@ -6,13 +6,15 @@ import type {
   PrepareDownloadsResponse,
 } from '../../src/services/messages';
 import { getJobArtifacts } from '../../src/storage/jobs';
+import { getExtensionApi } from '../../src/utils/ext-api';
 import { log } from '../../src/utils/logger';
 
+const ext = getExtensionApi();
 const sharedTypstEngine = new RecyclableTypstEngine(8);
 const runningJobs = new Set<string>();
 const activeBlobUrls = new Set<string>();
 
-chrome.runtime.onMessage.addListener(
+ext?.runtime.onMessage.addListener(
   (
     msg: ExtensionMessage,
     _sender: chrome.runtime.MessageSender,
@@ -29,10 +31,12 @@ chrome.runtime.onMessage.addListener(
 
       runExportJob(msg.jobId, { typstEngine: sharedTypstEngine })
         .then(async () => {
-          await chrome.runtime.sendMessage({
-            type: 'BG_DOWNLOAD_JOB',
-            jobId: msg.jobId,
-          }).catch(() => undefined);
+          await ext?.runtime
+            .sendMessage({
+              type: 'BG_DOWNLOAD_JOB',
+              jobId: msg.jobId,
+            })
+            .catch(() => undefined);
         })
         .catch((err) => {
           log('error', 'offscreen', `Export job ${msg.jobId} failed`, err);

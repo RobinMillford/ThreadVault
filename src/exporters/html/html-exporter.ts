@@ -387,13 +387,19 @@ export function exportToHtml(
 
     const renderedBlocks = msg.blocks
       .map((b) => renderBlockHtml(b, bundlePaths, assetBinaries, standalone, includeImages))
-      .filter(Boolean);
+      .filter((chunk) => chunk.trim().length > 0 && chunk !== '<p></p>');
     const bodyHtml =
       renderedBlocks.length > 0
         ? renderedBlocks.join('\n')
         : msg.rawText
           ? `<p>${escapeHtml(cleanExtractedProseText(msg.rawText))}</p>`
-          : '';
+          : msg.attachments.length > 0
+            ? `<p>${escapeHtml(
+                `[Attachment: ${msg.attachments
+                  .map((id) => scoped.assets.find((a) => a.id === id)?.filename ?? id)
+                  .join(', ')}]`,
+              )}</p>`
+            : '';
 
     const citationsHtml =
       settings.pdf.includeCitations && msg.citations.length > 0

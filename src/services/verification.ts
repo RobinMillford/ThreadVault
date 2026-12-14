@@ -3,9 +3,11 @@ import type { Conversation } from '../core/models/conversation';
 import type { VerificationReport } from '../core/models/job';
 import type { ExportFormat, ExportSettings } from '../core/models/settings';
 import { filterConversationForSelection } from '../core/branches/branch-builder';
+import { getExtensionApi } from '../utils/ext-api';
 
-if (typeof chrome !== 'undefined' && chrome.runtime?.getURL) {
-  pdfjsLib.GlobalWorkerOptions.workerSrc = chrome.runtime.getURL('wasm/pdf.worker.min.mjs');
+const ext = getExtensionApi();
+if (ext?.runtime?.getURL) {
+  pdfjsLib.GlobalWorkerOptions.workerSrc = ext.runtime.getURL('wasm/pdf.worker.min.mjs');
 }
 
 export interface VerificationInput {

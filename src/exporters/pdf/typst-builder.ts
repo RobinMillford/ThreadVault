@@ -275,14 +275,20 @@ function renderBlocksToTypst(
 
         const headerCells = Array.from({ length: colCount }, (_, i) => {
           const cell = block.headers[i];
-          return cell ? `[*${renderInlinesToTypst(cell, shadowAssets)}*]` : '[]';
+          const inner = cell ? renderInlinesToTypst(cell, shadowAssets).trim() : '';
+          return inner ? `[#strong[${inner}]]` : '[]';
         }).join(', ');
+
+        if (block.headers.length === 0 && block.rows.length === 0) {
+          break;
+        }
 
         const rowCells = block.rows
           .map((row) =>
             Array.from({ length: colCount }, (_, i) => {
               const cell = row[i];
-              return cell ? `[${renderInlinesToTypst(cell, shadowAssets)}]` : '[]';
+              const inner = cell ? renderInlinesToTypst(cell, shadowAssets).trim() : '';
+              return inner ? `[${inner}]` : '[]';
             }).join(', '),
           )
           .join(',\n  ');
@@ -466,6 +472,11 @@ export function renderMessageToTypst(options: {
     bodyParts.push(blocksMarkup);
   } else if (msg.rawText) {
     bodyParts.push(`${typstLiteral(cleanExtractedProseText(msg.rawText))}\n`);
+  } else if (msg.attachments.length > 0) {
+    const names = msg.attachments
+      .map((id) => assetsMeta.find((a) => a.id === id)?.filename ?? id)
+      .join(', ');
+    bodyParts.push(`${typstLiteral(`[Attachment: ${names}]`)}\n`);
   } else {
     bodyParts.push(`${typstLiteral('(Empty message)')}\n`);
   }

@@ -2,6 +2,7 @@ import initTypstWasm, {
   TypstCompilerBuilder,
   type TypstCompiler as RawTypstCompiler,
 } from '@myriaddreamin/typst-ts-web-compiler';
+import { getExtensionApi } from '../../utils/ext-api';
 
 const CORE_FONTS = [
   'OpenSans-Regular.ttf',
@@ -52,15 +53,19 @@ let wasmInitPromise: Promise<void> | null = null;
 const cachedFontMap = new Map<string, Uint8Array>();
 
 export function isExtensionOrigin(): boolean {
+  const ext = getExtensionApi();
+  const proto = typeof self !== 'undefined' ? self.location?.protocol : '';
   return (
-    (typeof chrome !== 'undefined' && Boolean(chrome.runtime?.getURL)) ||
-    (typeof self !== 'undefined' && self.location?.protocol === 'chrome-extension:')
+    Boolean(ext?.runtime?.getURL) ||
+    proto === 'chrome-extension:' ||
+    proto === 'moz-extension:'
   );
 }
 
 export function getExtensionAssetUrl(relativePath: string): string {
-  if (typeof chrome !== 'undefined' && chrome.runtime?.getURL) {
-    return chrome.runtime.getURL(relativePath);
+  const ext = getExtensionApi();
+  if (ext?.runtime?.getURL) {
+    return ext.runtime.getURL(relativePath);
   }
   return new URL(`/${relativePath}`, self.location.origin).href;
 }

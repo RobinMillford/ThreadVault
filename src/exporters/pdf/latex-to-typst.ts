@@ -217,7 +217,12 @@ function convertTexInner(raw: string): string {
   s = replaceCommandWithArgs(s, '\\tfrac', 2, ([a, b]) => `frac(${convertTexInner(a!)}, ${convertTexInner(b!)})`);
   s = replaceCommandWithArgs(s, '\\binom', 2, ([a, b]) => `binom(${convertTexInner(a!)}, ${convertTexInner(b!)})`);
   s = replaceCommandWithArgs(s, '\\sqrt', 1, ([a]) => `sqrt(${convertTexInner(a!)})`);
-  s = replaceCommandWithArgs(s, '\\text', 1, ([a]) => `"${(a ?? '').replace(/"/g, '\\"')}"`);
+  s = replaceCommandWithArgs(
+    s,
+    '\\text',
+    1,
+    ([a]) => `"${(a ?? '').replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`,
+  );
   s = replaceCommandWithArgs(s, '\\mathrm', 1, ([a]) => `upright(${convertTexInner(a!)})`);
   s = replaceCommandWithArgs(s, '\\mathbf', 1, ([a]) => `bold(${convertTexInner(a!)})`);
   s = replaceCommandWithArgs(s, '\\boldsymbol', 1, ([a]) => `bold(${convertTexInner(a!)})`);
@@ -240,8 +245,9 @@ function convertTexInner(raw: string): string {
     s = s.replace(re, ` ${SYMBOL_MAP[key]!} `);
   }
 
-  // Convert remaining {group} -> (group) carefully
-  s = s.replace(/\\([{}_%&#$])/g, '$1');
+  // Convert remaining {group} -> (group) carefully, keeping Typst math delimiters ($ and #) quoted
+  s = s.replace(/\\([$#])/g, '"$1"');
+  s = s.replace(/\\([{}_%&])/g, '$1');
   s = s.replace(/\{([^{}]+)\}/g, '($1)');
 
   // If any unknown backslash macro remains, fall back to a quoted safe string inside math

@@ -272,13 +272,18 @@ export function exportToMarkdown(
     let renderedAnyBlock = false;
     for (const block of msg.blocks) {
       const rendered = renderBlock(block, assetPaths, includeImages);
-      if (rendered) {
+      if (rendered.trim()) {
         msgLines.push(rendered);
         renderedAnyBlock = true;
       }
     }
     if (!renderedAnyBlock && msg.rawText) {
       msgLines.push(cleanExtractedProseText(msg.rawText));
+    } else if (!renderedAnyBlock && msg.attachments.length > 0) {
+      const names = msg.attachments
+        .map((id) => scoped.assets.find((a) => a.id === id)?.filename ?? id)
+        .join(', ');
+      msgLines.push(`[Attachment: ${names}]`);
     }
 
     if (settings.markdown.includeCitations && msg.citations.length > 0) {

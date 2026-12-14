@@ -33,6 +33,7 @@ export interface DomExtractionOptions {
   maxScrollSteps?: number;
   scrollDelayMs?: number;
   maxScrollDurationMs?: number;
+  onImageObserved?: (url: string, liveImg?: HTMLImageElement) => void;
 }
 
 interface AdapterTurnElement {
@@ -381,7 +382,12 @@ function extractTurnsFromDom(doc: Document): {
           timestamp: ts,
         });
       } else if (roleNodes.length > 1) {
-        roleNodes.forEach((rn, subIdx) => {
+        const nonEmptyRoleNodes = roleNodes.filter((rn) => {
+          const txt = (rn.textContent ?? '').replace(/\s+/g, ' ').trim();
+          return txt.length > 0 || Boolean(rn.querySelector('img, pre, table, math, canvas, svg, [data-testid*="canvas"], [data-testid*="artifact"]'));
+        });
+        const activeRoleNodes = nonEmptyRoleNodes.length > 0 ? nonEmptyRoleNodes : roleNodes;
+        activeRoleNodes.forEach((rn, subIdx) => {
           const { role, authorRole } = inferRoleFromElement(rn, 'other');
           const msgId =
             rn.getAttribute('data-message-id') ??
@@ -392,9 +398,9 @@ function extractTurnsFromDom(doc: Document): {
             rn.querySelector('time[datetime]')?.getAttribute('datetime') ??
             undefined;
           turns.push({
-            element: rn,
+            element: activeRoleNodes.length === 1 ? wrapper : rn,
             turnIndex,
-            testId: testId ? `${testId}#sub-${subIdx}` : undefined,
+            testId: testId ? (activeRoleNodes.length === 1 ? testId : `${testId}#sub-${subIdx}`) : undefined,
             messageId: msgId,
             role,
             authorRole,
@@ -429,16 +435,41 @@ function extractTurnsFromDom(doc: Document): {
     const ordered = sortElementsInDocumentOrder(combined);
     const hasSearchUnitOnly =
       ordered.every((el) => el.hasAttribute('data-chatgpt-search-unit-key'));
+
+    const expandToEnclosingSingleRoleTurn = (el: Element): Element => {
+      const parent = el.parentElement;
+      if (
+        !parent ||
+        parent === doc.body ||
+        parent === doc.documentElement ||
+        parent.matches('main, [role="main"], ul, ol, [data-testid="conversation-turn-list"]') ||
+        isNonTurnWrapperContainer(parent) ||
+        isIgnoredChromeContainer(parent)
+      ) {
+        return el;
+      }
+      const roleChildren = filterOutNestedElements(Array.from(parent.querySelectorAll(explicitRoleSelector)));
+      if (roleChildren.length !== 1) return el;
+      const hasSiblingContent = Array.from(parent.querySelectorAll('img, [data-testid*="canvas"], [data-testid*="attachment"]')).some(
+        (node) => !el.contains(node),
+      );
+      return hasSiblingContent ? parent : el;
+    };
+
     const turns: AdapterTurnElement[] = ordered.map((el, idx) => {
       const { role, authorRole } = inferRoleFromElement(el, idx % 2 === 0 ? 'user' : 'assistant');
+      const turnEl = expandToEnclosingSingleRoleTurn(el);
       return {
-        element: el,
-        testId: el.getAttribute('data-testid') ?? undefined,
-        messageId: el.getAttribute('data-message-id') ?? undefined,
+        element: turnEl,
+        testId: el.getAttribute('data-testid') ?? turnEl.getAttribute('data-testid') ?? undefined,
+        messageId: el.getAttribute('data-message-id') ?? turnEl.getAttribute('data-message-id') ?? undefined,
         role,
         authorRole,
         modelSlug: el.getAttribute('data-message-model-slug') ?? undefined,
-        timestamp: el.querySelector('time[datetime]')?.getAttribute('datetime') ?? undefined,
+        timestamp:
+          turnEl.querySelector('time[datetime]')?.getAttribute('datetime') ??
+          el.querySelector('time[datetime]')?.getAttribute('datetime') ??
+          undefined,
       };
     });
     return finalizeTurnExtraction({
@@ -609,7 +640,42 @@ function normalizeCitationPillLabel(rawText: string, href: string): string {
   }
 }
 
-function syncAndFilterImages(liveRoot: Element, cloneRoot: Element, baseUrl: string): void {
+function extractBackgroundImageUrl(el: Element): string {
+  const styleAttr = el.getAttribute('style') ?? '';
+  let bg = '';
+  const inlineMatch = styleAttr.match(/background-image\s*:\s*url\(\s*['"]?([^'")]+)['"]?\s*\)/i);
+  if (inlineMatch?.[1]) {
+    bg = inlineMatch[1];
+  } else {
+    try {
+      const computed = el.ownerDocument?.defaultView?.getComputedStyle(el)?.backgroundImage ?? '';
+      const compMatch = computed.match(/url\(\s*['"]?([^'")]+)['"]?\s*\)/i);
+      if (compMatch?.[1]) bg = compMatch[1];
+    } catch {
+      // Ignore computed style errors in mocked DOM
+    }
+  }
+  return bg.trim();
+}
+
+function resolvePictureOrImgSource(liveImg: Element | undefined, cloneImg: Element): string {
+  const srcsetCandidate = pickHighestResFromSrcset(
+    liveImg?.getAttribute('srcset') ??
+      cloneImg.getAttribute('srcset') ??
+      liveImg?.closest('picture')?.querySelector('source[srcset]')?.getAttribute('srcset') ??
+      cloneImg.closest('picture')?.querySelector('source[srcset]')?.getAttribute('srcset'),
+  );
+  const liveCurrent = (liveImg as HTMLImageElement | undefined)?.currentSrc || '';
+  const fallbackAttr = extractImageSrcFromElement(liveImg ?? cloneImg);
+  return srcsetCandidate || liveCurrent || fallbackAttr;
+}
+
+function syncAndFilterImages(
+  liveRoot: Element,
+  cloneRoot: Element,
+  baseUrl: string,
+  onImageObserved?: (url: string, liveImg?: HTMLImageElement) => void,
+): void {
   const liveImgs = Array.from(liveRoot.querySelectorAll('img'));
   const cloneImgs = Array.from(cloneRoot.querySelectorAll('img'));
 
@@ -617,12 +683,7 @@ function syncAndFilterImages(liveRoot: Element, cloneRoot: Element, baseUrl: str
     const cloneImg = cloneImgs[i]!;
     const liveImg = liveImgs[i] as HTMLImageElement | undefined;
 
-    const srcsetCandidate = pickHighestResFromSrcset(
-      liveImg?.getAttribute('srcset') ?? cloneImg.getAttribute('srcset'),
-    );
-    const liveCurrent = liveImg?.currentSrc || '';
-    const fallbackAttr = extractImageSrcFromElement(liveImg ?? cloneImg);
-    const rawCandidate = srcsetCandidate || liveCurrent || fallbackAttr;
+    const rawCandidate = resolvePictureOrImgSource(liveImg, cloneImg);
     const resolvedUrl = resolveSafeImageUrl(rawCandidate, baseUrl);
 
     const width =
@@ -652,12 +713,63 @@ function syncAndFilterImages(liveRoot: Element, cloneRoot: Element, baseUrl: str
 
     cloneImg.setAttribute('src', resolvedUrl);
     cloneImg.removeAttribute('srcset');
+    onImageObserved?.(resolvedUrl, liveImg);
   }
+
+  // Capture CSS background-image thumbnails (used by some ChatGPT attachment previews) when no <img> exists inside
+  const liveStyled = Array.from(liveRoot.querySelectorAll('[style*="background-image"]'));
+  const cloneStyled = Array.from(cloneRoot.querySelectorAll('[style*="background-image"]'));
+  for (let i = 0; i < cloneStyled.length; i++) {
+    const cloneBox = cloneStyled[i]!;
+    const liveBox = liveStyled[i];
+    if (cloneBox.querySelector('img')) continue;
+    const bgRaw = extractBackgroundImageUrl(liveBox ?? cloneBox);
+    const resolvedBg = resolveSafeImageUrl(bgRaw, baseUrl);
+    if (
+      !resolvedBg ||
+      isFaviconOrTinyUiImage({
+        src: resolvedBg,
+        className: cloneBox.getAttribute('class') ?? '',
+        alt: cloneBox.getAttribute('aria-label') ?? '',
+      })
+    ) {
+      continue;
+    }
+    const doc = cloneRoot.ownerDocument;
+    if (doc) {
+      const img = doc.createElement('img');
+      img.setAttribute('src', resolvedBg);
+      img.setAttribute('alt', cloneBox.getAttribute('aria-label') || 'Attachment image');
+      cloneBox.appendChild(img);
+      onImageObserved?.(resolvedBg);
+    }
+  }
+}
+
+const FILE_EXT_BADGE_RE = /\.(?:pdf|docx?|xlsx?|pptx?|csv|txt|md|json|zip|tar|gz|png|jpe?g|webp|gif|py|ts|js|html)\b/i;
+const KNOWN_UI_ACTION_BUTTON_RE =
+  /^(?:copy|copy code|edit|regenerate|try again|read aloud|share|good response|bad response|like|dislike|continue generating|keep generating|show more|load more|more|close|cancel|save|send|stop|scroll to bottom|\d+\s*\/\s*\d+)$/i;
+
+function isAttachmentOrContentCardButton(btn: Element): boolean {
+  if (
+    btn.matches('[data-testid*="attachment"], [data-testid*="file"], [data-testid*="canvas"], [data-testid*="artifact"]') ||
+    Boolean(btn.querySelector('[data-testid*="attachment"], [data-testid*="file"], [data-testid*="canvas"], [data-testid*="artifact"]'))
+  ) {
+    return true;
+  }
+  const text = (btn.textContent ?? '').replace(/\s+/g, ' ').trim();
+  if (!text || KNOWN_UI_ACTION_BUTTON_RE.test(text)) return false;
+  if (FILE_EXT_BADGE_RE.test(text)) return true;
+  // Preserve larger content-bearing cards (e.g. collapsed Canvas/document cards) inside buttons
+  if (text.length >= 28 && !btn.closest('[data-testid="turn-action-controls"], [data-testid*="turn-action"]')) {
+    return true;
+  }
+  return false;
 }
 
 function stripUiAndMapChrome(clone: Element): void {
   const richContentSelector =
-    'img[src], .markdown, [data-testid="message-text"], p, pre, table, ul, ol, h1, h2, h3, h4, figure, blockquote, [data-testid*="artifact"], [data-testid*="canvas"]';
+    'img[src], .markdown, [data-testid="message-text"], p, pre, table, ul, ol, h1, h2, h3, h4, figure, blockquote, [data-testid*="artifact"], [data-testid*="canvas"], .ProseMirror, [contenteditable="true"]';
 
   // 1. Remove explicit interactive chrome, tooltips, action controls, canvas, Mapbox UI
   for (const ui of Array.from(
@@ -684,9 +796,9 @@ function stripUiAndMapChrome(clone: Element): void {
       ].join(', '),
     ),
   )) {
-    // Preserve uploaded user screenshots, assistant chart/image buttons, or Canvas cards wrapped in <button>
+    // Preserve uploaded user screenshots, file attachment chips, assistant chart/image buttons, or Canvas cards wrapped in <button>
     if (ui.tagName.toLowerCase() === 'button') {
-      if (ui.querySelector(richContentSelector)) {
+      if (ui.querySelector(richContentSelector) || isAttachmentOrContentCardButton(ui)) {
         const frag = clone.ownerDocument.createDocumentFragment();
         while (ui.firstChild) frag.appendChild(ui.firstChild);
         ui.replaceWith(frag);
@@ -695,10 +807,10 @@ function stripUiAndMapChrome(clone: Element): void {
       ui.remove();
       continue;
     }
-    // Never wipe an entire turn/prose block inside decorative/feedback/branch selectors
+    // Never wipe an entire turn/prose/image/canvas block inside decorative/feedback/branch selectors
     if (
       ui.matches('[data-testid*="branch"], [data-testid*="feedback"], [data-testid*="action-button"]') &&
-      ui.querySelector('.markdown, [data-message-author-role], pre, table, p')
+      ui.querySelector(richContentSelector + ', [data-message-author-role]')
     ) {
       continue;
     }
@@ -736,7 +848,7 @@ function extractStructuredPlaceCards(clone: Element, baseUrl: string): ContentBl
   const cardEls = filterOutNestedElements(
     Array.from(
       clone.querySelectorAll(
-        '[data-testid*="place"], [data-testid*="entity"], [data-testid*="location"], .place-card',
+        '[data-testid*="place-card"], [data-testid*="places"], [data-testid="place"], [data-testid*="entity"], [data-testid*="location"], .place-card',
       ),
     ),
   );
@@ -1035,10 +1147,30 @@ function convertInlineDiagramSvgsToImg(liveRoot: Element, cloneRoot: Element): v
   }
 }
 
+function deduplicateAdjacentIdenticalBlocks(blocks: ContentBlock[]): ContentBlock[] {
+  const out: ContentBlock[] = [];
+  let prevShortText = '';
+  for (const b of blocks) {
+    if (b.type === 'paragraph' || b.type === 'heading') {
+      const txt = blocksToPlainText([b]).replace(/\s+/g, ' ').trim();
+      if (txt && txt.length <= 200 && txt === prevShortText) {
+        continue;
+      }
+      prevShortText = txt;
+    } else {
+      prevShortText = '';
+    }
+    out.push(b);
+  }
+  return out;
+}
+
 function extractDomMessageBody(
   turnEl: Element,
   baseUrl: string,
   role?: MessageRole,
+  onImageObserved?: (url: string, liveImg?: HTMLImageElement) => void,
+  doc?: Document,
 ): {
   blocks: ContentBlock[];
   citations: Citation[];
@@ -1070,7 +1202,7 @@ function extractDomMessageBody(
 
   const clone = turnEl.cloneNode(true) as Element;
 
-  syncAndFilterImages(turnEl, clone, baseUrl);
+  syncAndFilterImages(turnEl, clone, baseUrl, onImageObserved);
   convertInlineDiagramSvgsToImg(turnEl, clone);
   replaceKatexWithLatexPlaceholders(clone);
   stripUiAndMapChrome(clone);
@@ -1095,7 +1227,9 @@ function extractDomMessageBody(
 
   const matchedBodies = filterOutNestedElements(
     Array.from(
-      clone.querySelectorAll('.markdown, [data-testid="message-text"], .whitespace-pre-wrap'),
+      clone.querySelectorAll(
+        '.markdown, [data-testid="message-text"], .whitespace-pre-wrap, [data-testid*="canvas"], [data-testid*="artifact"], .ProseMirror, [contenteditable="true"]',
+      ),
     ),
   ).filter(
     (el) =>
@@ -1105,13 +1239,22 @@ function extractDomMessageBody(
       ),
   );
 
+  const matchedTextLen = matchedBodies.reduce(
+    (sum, el) => sum + (el.textContent?.replace(/\s+/g, ' ').trim().length ?? 0),
+    0,
+  );
+  const cloneTextLen = clone.textContent?.replace(/\s+/g, ' ').trim().length ?? 0;
+  const useWholeClone =
+    matchedBodies.length === 0 ||
+    (matchedTextLen <= 180 && cloneTextLen >= matchedTextLen + 40);
+
   const blocks: ContentBlock[] = [];
-  const bodyRoots: Element[] = matchedBodies.length > 0 ? matchedBodies : [clone];
+  const bodyRoots: Element[] = !useWholeClone ? matchedBodies : [clone];
 
   const preBodyImageBlocks: ContentBlock[] = [];
   const postBodyImageBlocks: ContentBlock[] = [];
 
-  if (matchedBodies.length > 0) {
+  if (!useWholeClone && matchedBodies.length > 0) {
     const firstBody = matchedBodies[0]!;
     for (const img of Array.from(clone.querySelectorAll('img[src]'))) {
       if (matchedBodies.some((root) => root.contains(img))) continue;
@@ -1136,20 +1279,73 @@ function extractDomMessageBody(
 
   const parseRootsIntoBlocks = (roots: Element[]) => {
     for (const root of roots) {
+      const rootCopy = root.cloneNode(true) as Element;
       const hasRichHtml = Boolean(
-        root.querySelector(
+        rootCopy.querySelector(
           'pre, table, ul, ol, h1, h2, h3, h4, h5, h6, blockquote, strong, b, em, i, code, a',
         ),
       );
-      const cleanHtml = sanitizeHtmlString(root.innerHTML);
+
+      // Protect already-validated img[src] (especially blob: and data:image/ URLs) across DOMPurify
+      const imgTokens = new Map<string, { src: string; alt?: string; title?: string; position: 'pre' | 'post' }>();
+      let imgTokenCounter = 0;
+      const rootDoc = rootCopy.ownerDocument ?? clone.ownerDocument;
+      for (const img of Array.from(rootCopy.querySelectorAll('img[src]'))) {
+        const src = img.getAttribute('src') ?? '';
+        if (!src) continue;
+        const token = `tvimg_${++imgTokenCounter}`;
+        imgTokens.set(token, {
+          src,
+          alt: img.getAttribute('alt') ?? undefined,
+          title: img.getAttribute('title') ?? undefined,
+          position: img.closest('.whitespace-pre-wrap') ? 'post' : 'pre',
+        });
+        if (rootDoc) {
+          const placeholder = rootDoc.createElement('span');
+          placeholder.setAttribute('data-tv-img-token', token);
+          img.replaceWith(placeholder);
+        }
+      }
+
+      const cleanHtml = sanitizeHtmlString(rootCopy.innerHTML);
       const parsedDoc = new DOMParser().parseFromString(cleanHtml, 'text/html');
 
+      for (const ph of Array.from(parsedDoc.body.querySelectorAll('span[data-tv-img-token]'))) {
+        const token = ph.getAttribute('data-tv-img-token') ?? '';
+        const meta = imgTokens.get(token);
+        if (!meta) continue;
+        const restoredImg = parsedDoc.createElement('img');
+        restoredImg.setAttribute('src', meta.src);
+        if (meta.alt) restoredImg.setAttribute('alt', meta.alt);
+        if (meta.title) restoredImg.setAttribute('title', meta.title);
+        ph.replaceWith(restoredImg);
+      }
+
       if (role === 'user' && !hasRichHtml) {
+        const inlineImgs = Array.from(imgTokens.values());
         const userMd = domBodyToUserMarkdownText(parsedDoc.body);
         if (userMd && !isMapOrUiNoiseText(userMd)) {
           const mdBlocks = parseMarkdownToBlocks(userMd);
           if (mdBlocks.length > 0) {
+            for (const im of inlineImgs) {
+              if (im.position === 'pre') {
+                blocks.push({
+                  type: 'image',
+                  src: im.src,
+                  ...(im.alt ? { alt: im.alt } : {}),
+                });
+              }
+            }
             blocks.push(...mdBlocks);
+            for (const im of inlineImgs) {
+              if (im.position === 'post') {
+                blocks.push({
+                  type: 'image',
+                  src: im.src,
+                  ...(im.alt ? { alt: im.alt } : {}),
+                });
+              }
+            }
             continue;
           }
         }
@@ -1176,10 +1372,29 @@ function extractDomMessageBody(
     parseRootsIntoBlocks([clone]);
   }
 
+  // If this turn only contains a collapsed Canvas card title, try pulling matching open Canvas panel prose if visible
+  if (role === 'assistant' && doc && clone.querySelector('[data-testid*="canvas"], [data-testid*="artifact"]')) {
+    const bodyText = blocksToPlainText(blocks).replace(/\s+/g, ' ').trim();
+    if (bodyText && bodyText.length <= 180) {
+      const openCanvas = doc.querySelector(
+        '[data-testid="canvas-panel"] .ProseMirror, [data-testid="canvas-editor"] .ProseMirror, aside .ProseMirror[contenteditable="true"]',
+      );
+      const canvasText = openCanvas?.textContent?.replace(/\s+/g, ' ').trim() ?? '';
+      if (openCanvas && canvasText.length > bodyText.length + 40) {
+        const titleHead = bodyText.slice(0, 48).toLowerCase();
+        if (canvasText.toLowerCase().includes(titleHead)) {
+          parseRootsIntoBlocks([openCanvas]);
+        }
+      }
+    }
+  }
+
   blocks.push(...postBodyImageBlocks);
   if (placeCallout) {
     blocks.push(placeCallout);
   }
+
+  const dedupedBlocks = deduplicateAdjacentIdenticalBlocks(blocks);
 
   const images: Array<{ src: string; alt?: string }> = [];
   const seenImgSrcs = new Set<string>();
@@ -1191,7 +1406,7 @@ function extractDomMessageBody(
     }
   }
 
-  return { blocks, citations, images };
+  return { blocks: dedupedBlocks, citations, images };
 }
 
 function detectDomCompleteness(
@@ -1368,10 +1583,28 @@ interface AccumulatedTurnRecord {
   textSignature: string;
   plainLength: number;
   sourceLength: number;
+  rawImgCount: number;
   blocks: ContentBlock[];
   citations: Citation[];
   images: Array<{ src: string; alt?: string }>;
   discoveryOrder: number;
+  lastScrollTop: number;
+  approxDocY?: number;
+  seenInPhase2: boolean;
+}
+
+function measureTurnDocY(turnEl: Element, scrollContainer: HTMLElement | null): number | undefined {
+  try {
+    const r = turnEl.getBoundingClientRect();
+    if (r.width === 0 && r.height === 0 && r.top === 0 && r.bottom === 0) {
+      return undefined;
+    }
+    const cTop = scrollContainer ? scrollContainer.getBoundingClientRect().top : 0;
+    const sTop = scrollContainer ? scrollContainer.scrollTop : 0;
+    return Math.round(r.top - cTop + sTop);
+  } catch {
+    return undefined;
+  }
 }
 
 function buildContentSignature(role: MessageRole, rawText: string, imageCount: number): string {
@@ -1472,10 +1705,44 @@ export async function extractConversationFromDocument(
   const accumulated: AccumulatedTurnRecord[] = [];
   const keyByElement = new WeakMap<Element, string>();
   const recordByKey = new Map<string, AccumulatedTurnRecord>();
+  const phase2OrderKeys: string[] = [];
   const allWarnings = new Set<string>(initialExtraction.warnings);
   let latestStrategy = initialExtraction.strategy;
   let latestHeuristic = initialExtraction.isHeuristicFallback;
   let nextSeq = 0;
+
+  const findCachedRecordForTurn = (
+    turn: AdapterTurnElement,
+    sourceLen: number,
+    rawImgCount: number,
+  ): AccumulatedTurnRecord | undefined => {
+    const byElKey = keyByElement.get(turn.element);
+    if (byElKey) {
+      const rec = recordByKey.get(byElKey);
+      if (rec && rec.sourceLength === sourceLen && rec.rawImgCount === rawImgCount && rec.blocks.length > 0) {
+        return rec;
+      }
+      return undefined;
+    }
+    if (turn.messageId) {
+      const rec = accumulated.find((r) => r.messageId === turn.messageId);
+      if (rec && rec.sourceLength === sourceLen && rec.rawImgCount === rawImgCount && rec.blocks.length > 0) {
+        return rec;
+      }
+    }
+    if (turn.testId) {
+      const rec = accumulated.find(
+        (r) =>
+          r.testId === turn.testId &&
+          r.role === turn.role &&
+          (!turn.messageId || !r.messageId || r.messageId === turn.messageId),
+      );
+      if (rec && rec.sourceLength === sourceLen && rec.rawImgCount === rawImgCount && rec.blocks.length > 0) {
+        return rec;
+      }
+    }
+    return undefined;
+  };
 
   const findExistingKeyForTurn = (
     turn: AdapterTurnElement,
@@ -1531,7 +1798,28 @@ export async function extractConversationFromDocument(
     return sigMatch?.key;
   };
 
-  const collectDomSnapshot = (): number => {
+  const recordPhase2Key = (key: string, snapKeys: string[], snapIdx: number) => {
+    const rec = recordByKey.get(key);
+    if (rec) rec.seenInPhase2 = true;
+    if (phase2OrderKeys.includes(key)) return;
+
+    let inserted = false;
+    for (let j = snapIdx - 1; j >= 0; j--) {
+      const prevKey = snapKeys[j];
+      if (!prevKey) continue;
+      const pIdx = phase2OrderKeys.indexOf(prevKey);
+      if (pIdx >= 0) {
+        phase2OrderKeys.splice(pIdx + 1, 0, key);
+        inserted = true;
+        break;
+      }
+    }
+    if (!inserted) {
+      phase2OrderKeys.push(key);
+    }
+  };
+
+  const collectDomSnapshot = (phase: 'initial' | 'up' | 'down' | 'restore' = 'initial'): number => {
     const snap = extractTurnsFromDom(doc);
     for (const w of snap.warnings) allWarnings.add(w);
     if (snap.turns.length > 0) {
@@ -1539,21 +1827,34 @@ export async function extractConversationFromDocument(
       latestHeuristic = snap.isHeuristicFallback;
     }
 
+    const currentScrollTop = primaryScroll ? primaryScroll.scrollTop : 0;
     const snapKeys: string[] = [];
 
     for (let i = 0; i < snap.turns.length; i++) {
       const turn = snap.turns[i]!;
-      const sourceLen = (turn.element.textContent?.length ?? 0) + turn.element.querySelectorAll('img').length * 100;
-      const existingElKey = keyByElement.get(turn.element);
-      if (existingElKey) {
-        const existingRec = recordByKey.get(existingElKey);
-        if (existingRec && existingRec.sourceLength === sourceLen && existingRec.blocks.length > 0) {
-          if (!snapKeys.includes(existingElKey)) snapKeys.push(existingElKey);
-          continue;
-        }
+      const rawImgCount = turn.element.querySelectorAll('img').length;
+      const sourceLen = (turn.element.textContent?.length ?? 0) + rawImgCount * 100;
+      const docY = measureTurnDocY(turn.element, primaryScroll);
+
+      const cachedRec = findCachedRecordForTurn(turn, sourceLen, rawImgCount);
+      if (cachedRec) {
+        cachedRec.element = turn.element;
+        cachedRec.lastScrollTop = currentScrollTop;
+        if (docY !== undefined) cachedRec.approxDocY = docY;
+        keyByElement.set(turn.element, cachedRec.key);
+        if (!snapKeys.includes(cachedRec.key)) snapKeys.push(cachedRec.key);
+        if (phase === 'down') recordPhase2Key(cachedRec.key, snapKeys, i);
+        continue;
       }
 
-      const { blocks, citations, images } = extractDomMessageBody(turn.element, urlString, turn.role);
+      const existingElKey = keyByElement.get(turn.element);
+      const { blocks, citations, images } = extractDomMessageBody(
+        turn.element,
+        urlString,
+        turn.role,
+        options.onImageObserved,
+        doc,
+      );
       const plain = blocksToPlainText(blocks);
       const plainLen = plain.replace(/\s+/g, ' ').trim().length;
       const textSig = buildContentSignature(turn.role, plain, images.length);
@@ -1572,6 +1873,7 @@ export async function extractConversationFromDocument(
           rec.testId = rec.testId ?? turn.testId;
           rec.messageId = rec.messageId ?? turn.messageId;
           rec.sourceLength = sourceLen;
+          rec.rawImgCount = rawImgCount;
           rec.plainLength = plainLen;
           rec.textSignature = textSig;
           rec.blocks = blocks;
@@ -1579,9 +1881,25 @@ export async function extractConversationFromDocument(
           rec.images = images;
           rec.timestamp = rec.timestamp ?? turn.timestamp;
           rec.modelSlug = rec.modelSlug ?? turn.modelSlug;
+          rec.lastScrollTop = currentScrollTop;
+          if (docY !== undefined) rec.approxDocY = docY;
           keyByElement.set(turn.element, matchedKey);
         }
         if (!snapKeys.includes(matchedKey)) snapKeys.push(matchedKey);
+        if (phase === 'down') recordPhase2Key(matchedKey, snapKeys, i);
+        continue;
+      }
+
+      // During an active scroll sweep, don't commit an un-anchored empty stub without IDs
+      // if it hasn't hydrated yet; wait for it to hydrate or be captured once content appears.
+      if (
+        (phase === 'up' || phase === 'down') &&
+        blocks.length === 0 &&
+        images.length === 0 &&
+        !turn.messageId &&
+        !turn.testId &&
+        turn.turnIndex === undefined
+      ) {
         continue;
       }
 
@@ -1601,10 +1919,14 @@ export async function extractConversationFromDocument(
         textSignature: textSig,
         plainLength: plainLen,
         sourceLength: sourceLen,
+        rawImgCount,
         blocks,
         citations,
         images,
         discoveryOrder: nextSeq,
+        lastScrollTop: currentScrollTop,
+        approxDocY: docY,
+        seenInPhase2: phase === 'down',
       };
       keyByElement.set(turn.element, newKey);
       recordByKey.set(newKey, newRec);
@@ -1637,16 +1959,33 @@ export async function extractConversationFromDocument(
         }
         if (earliestNextPos >= 0) {
           accumulated.splice(earliestNextPos, 0, newRec);
+        } else if (phase === 'up') {
+          // Upward scroll with no overlap: place before any turns captured strictly lower down
+          const lowerIdx = accumulated.findIndex((r) => {
+            if (newRec.approxDocY !== undefined && r.approxDocY !== undefined) {
+              return r.approxDocY > newRec.approxDocY + 20;
+            }
+            return r.lastScrollTop > currentScrollTop + 20;
+          });
+          if (lowerIdx >= 0) {
+            accumulated.splice(lowerIdx, 0, newRec);
+          } else {
+            accumulated.push(newRec);
+          }
         } else {
           accumulated.push(newRec);
         }
+      }
+
+      if (phase === 'down') {
+        recordPhase2Key(newKey, snapKeys, i);
       }
     }
 
     return snap.turns.length;
   };
 
-  collectDomSnapshot();
+  collectDomSnapshot('initial');
 
   let didAutoScroll = false;
   let hitScrollLimit = false;
@@ -1661,11 +2000,22 @@ export async function extractConversationFromDocument(
     const prevOverflowAnchor = primaryScroll.style.overflowAnchor;
     const prevScrollBehavior = primaryScroll.style.scrollBehavior;
     const docEl = doc.documentElement;
+    const docBody = doc.body;
     const prevDocScrollBehavior = docEl?.style.scrollBehavior ?? '';
+    const prevBodyScrollBehavior = docBody?.style.scrollBehavior ?? '';
     let stepsUsed = 0;
     let lastScannedDownTop = -1;
 
     const hasTimedOut = () => Date.now() - startTime >= maxDurationMs;
+
+    const waitNextFrame = () =>
+      new Promise<void>((resolve) => {
+        if (delayMs > 0 && typeof requestAnimationFrame === 'function') {
+          requestAnimationFrame(() => resolve());
+        } else {
+          resolve();
+        }
+      });
 
     const waitForScrollDomSettle = async () => {
       if (delayMs <= 0) return;
@@ -1689,7 +2039,8 @@ export async function extractConversationFromDocument(
       }
 
       try {
-        const minWait = Math.min(delayMs, 90);
+        await waitNextFrame();
+        const minWait = Math.min(delayMs, 110);
         await new Promise((r) => setTimeout(r, minWait));
         if (!observer) {
           if (delayMs > minWait) {
@@ -1698,37 +2049,57 @@ export async function extractConversationFromDocument(
           return;
         }
         const waitStartedAt = Date.now();
-        const maxSettleWait = Math.max(delayMs * 3, 550);
+        const maxSettleWait = Math.max(delayMs * 3, 600);
         while (sawMutation && Date.now() - waitStartedAt < maxSettleWait) {
           const quietElapsed = Date.now() - lastMutationAt;
-          if (quietElapsed >= 110) break;
+          if (quietElapsed >= 120) break;
           await new Promise((r) => setTimeout(r, 45));
+        }
+
+        // If any mounted turn wrapper is still an empty skeleton, allow brief extra time to hydrate
+        const hasEmptyMountedTurn = () => {
+          const curTurns = extractTurnsFromDom(doc).turns;
+          return curTurns.some((t) => {
+            const txt = (t.element.textContent ?? '').trim();
+            return txt.length === 0 && t.element.querySelectorAll('img, pre, table').length === 0;
+          });
+        };
+        if (hasEmptyMountedTurn()) {
+          const hydrateDeadline = Date.now() + 260;
+          while (hasEmptyMountedTurn() && Date.now() < hydrateDeadline) {
+            await new Promise((r) => setTimeout(r, 65));
+          }
         }
       } finally {
         observer?.disconnect();
       }
     };
 
-    const triggerScrollAndSettle = async (targetTop: number) => {
+    const triggerScrollAndSettle = async (targetTop: number, phase: 'up' | 'down') => {
+      const beforeTop = primaryScroll.scrollTop;
+      let didScrollTo = false;
       try {
         if (typeof primaryScroll.scrollTo === 'function') {
-          primaryScroll.scrollTo({ top: targetTop, behavior: 'auto' });
+          primaryScroll.scrollTo({ top: targetTop, behavior: 'instant' as ScrollBehavior });
+          didScrollTo = Math.abs(primaryScroll.scrollTop - targetTop) <= 2 || primaryScroll.scrollTop !== beforeTop;
         }
       } catch {
         // Ignore if mocked environment omits or rejects scrollTo
       }
-      try {
-        primaryScroll.scrollTop = targetTop;
-      } catch {
-        // Ignore read-only scrollTop mocks
-      }
-      try {
-        primaryScroll.dispatchEvent(new Event('scroll'));
-      } catch {
-        // Ignore if mocked environment forbids Event
+      if (!didScrollTo) {
+        try {
+          primaryScroll.scrollTop = targetTop;
+        } catch {
+          // Ignore read-only scrollTop mocks
+        }
+        try {
+          primaryScroll.dispatchEvent(new Event('scroll'));
+        } catch {
+          // Ignore if mocked environment forbids Event
+        }
       }
       await waitForScrollDomSettle();
-      collectDomSnapshot();
+      collectDomSnapshot(phase);
     };
 
     try {
@@ -1737,18 +2108,22 @@ export async function extractConversationFromDocument(
         primaryScroll.style.overflowAnchor = 'none';
         primaryScroll.style.scrollBehavior = 'auto';
         if (docEl) docEl.style.scrollBehavior = 'auto';
+        if (docBody) docBody.style.scrollBehavior = 'auto';
       } catch {
         // Ignore style errors in restricted/mocked environments
       }
 
-      // Phase 1: Reach top (0) swiftly so older lazy-loaded history renders without wasting the sweep budget
+      // Phase 1: Scroll smoothly upward to 0 so older lazy-loaded history renders without jarring virtualizer shocks
       if (originalScrollTop > 0) {
-        const phase1MaxSteps = maxSteps < 8 ? maxSteps : Math.max(4, Math.min(18, Math.floor(maxSteps * 0.2)));
+        const phase1MaxSteps = maxSteps < 8 ? maxSteps : Math.max(4, Math.min(36, Math.floor(maxSteps * 0.25)));
         const viewport = primaryScroll.clientHeight > 100 ? primaryScroll.clientHeight : 800;
         const hopUp =
           maxSteps < 8
             ? Math.max(300, Math.floor(viewport * 0.85))
-            : Math.max(viewport * 2, Math.ceil(originalScrollTop / 4));
+            : Math.max(
+                Math.floor(viewport * 0.9),
+                Math.ceil(originalScrollTop / Math.max(4, phase1MaxSteps - 2)),
+              );
 
         let cursorTop = originalScrollTop;
         let zeroRounds = 0;
@@ -1760,7 +2135,7 @@ export async function extractConversationFromDocument(
         while (stepsUsed < phase1MaxSteps && !hasTimedOut()) {
           cursorTop = cursorTop > hopUp ? cursorTop - hopUp : 0;
           stepsUsed++;
-          await triggerScrollAndSettle(cursorTop);
+          await triggerScrollAndSettle(cursorTop, 'up');
 
           const countGrew = accumulated.length > prevAccumulatedCount;
           const heightGrew = primaryScroll.scrollHeight > prevHeight;
@@ -1792,7 +2167,7 @@ export async function extractConversationFromDocument(
 
       // Phase 2: Sweep overlappingly top-to-bottom across the full height, ALWAYS visiting the true bottom maxTop
       const viewport = primaryScroll.clientHeight > 100 ? primaryScroll.clientHeight : 800;
-      const baseStepDown = Math.max(220, Math.floor(viewport * 0.65));
+      const baseStepDown = Math.max(220, Math.floor(viewport * 0.55));
       const remainingSteps = Math.max(1, maxSteps - stepsUsed - 2);
       const initialMaxTop = Math.max(0, primaryScroll.scrollHeight - primaryScroll.clientHeight);
       const stepDown =
@@ -1807,7 +2182,7 @@ export async function extractConversationFromDocument(
         const maxTop = Math.max(0, primaryScroll.scrollHeight - primaryScroll.clientHeight);
         const targetTop = Math.min(pos, maxTop);
         stepsUsed++;
-        await triggerScrollAndSettle(targetTop);
+        await triggerScrollAndSettle(targetTop, 'down');
         lastScannedDownTop = targetTop;
 
         const updatedMaxTop = Math.max(0, primaryScroll.scrollHeight - primaryScroll.clientHeight);
@@ -1835,6 +2210,7 @@ export async function extractConversationFromDocument(
         primaryScroll.style.overflowAnchor = prevOverflowAnchor;
         primaryScroll.style.scrollBehavior = prevScrollBehavior;
         if (docEl) docEl.style.scrollBehavior = prevDocScrollBehavior;
+        if (docBody) docBody.style.scrollBehavior = prevBodyScrollBehavior;
       } catch {
         // Ignore style restore errors
       }
@@ -1844,16 +2220,54 @@ export async function extractConversationFromDocument(
         // Ignore read-only scrollTop mocks
       }
       // Capture one last snapshot back at original scroll position
-      collectDomSnapshot();
+      collectDomSnapshot('restore');
     }
   }
 
-  // If all collected turns have numeric turnIndex, enforce strict ascending turn order
+  // Canonicalize chronological turn order:
+  // 1) If every turn has a numeric data-testid="conversation-turn-N", sort strictly by turnIndex.
+  // 2) Otherwise, order by the Phase 2 monotonic top-to-bottom sweep (placing any unvisited turns by turnIndex / approxDocY / scrollTop).
   const allHaveTurnIndex =
     accumulated.length > 0 && accumulated.every((rec) => typeof rec.turnIndex === 'number');
   if (allHaveTurnIndex) {
     accumulated.sort(
       (a, b) => a.turnIndex! - b.turnIndex! || a.discoveryOrder - b.discoveryOrder,
+    );
+  } else if (phase2OrderKeys.length > 0) {
+    const scoreByKey = new Map<string, number>();
+    phase2OrderKeys.forEach((k, idx) => {
+      scoreByKey.set(k, (idx + 1) * 1000);
+    });
+    const phase2Recs = phase2OrderKeys
+      .map((k) => recordByKey.get(k))
+      .filter((r): r is AccumulatedTurnRecord => Boolean(r));
+
+    for (const rec of accumulated) {
+      if (scoreByKey.has(rec.key)) continue;
+      let anchorIdx = -1;
+      for (let idx = 0; idx < phase2Recs.length; idx++) {
+        const pRec = phase2Recs[idx]!;
+        if (rec.turnIndex !== undefined && pRec.turnIndex !== undefined) {
+          if (pRec.turnIndex < rec.turnIndex) anchorIdx = idx;
+          continue;
+        }
+        if (rec.approxDocY !== undefined && pRec.approxDocY !== undefined) {
+          if (pRec.approxDocY <= rec.approxDocY) anchorIdx = idx;
+          continue;
+        }
+        if (pRec.lastScrollTop <= rec.lastScrollTop) {
+          anchorIdx = idx;
+        }
+      }
+      const baseScore = anchorIdx >= 0 ? (anchorIdx + 1) * 1000 + 500 : 500;
+      scoreByKey.set(rec.key, baseScore);
+    }
+
+    accumulated.sort(
+      (a, b) =>
+        (scoreByKey.get(a.key) ?? 0) - (scoreByKey.get(b.key) ?? 0) ||
+        (a.turnIndex !== undefined && b.turnIndex !== undefined ? a.turnIndex - b.turnIndex : 0) ||
+        a.discoveryOrder - b.discoveryOrder,
     );
   }
 

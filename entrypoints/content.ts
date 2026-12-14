@@ -1,6 +1,7 @@
 import { extractConversationFromDocument } from '../src/adapters/chatgpt/dom-adapter';
 import type { Conversation } from '../src/core/models/conversation';
 import type { ExtensionMessage, ExtractResponse } from '../src/services/messages';
+import { getExtensionApi } from '../src/utils/ext-api';
 
 const MAX_SINGLE_PREFETCH_BYTES = 4 * 1024 * 1024;
 const MAX_TOTAL_PREFETCH_BYTES = 20 * 1024 * 1024;
@@ -40,8 +41,20 @@ function isSameOriginUrl(url: string, pageOrigin: string): boolean {
   }
 }
 
-async function prefetchAccessiblePageImages(conversation: Conversation, doc: Document): Promise<void> {
+async function prefetchAccessiblePageImages(
+  conversation: Conversation,
+  doc: Document,
+  eagerCache: Map<string, string>,
+  pendingEager: Promise<void>[],
+): Promise<void> {
+  if (pendingEager.length > 0) {
+    await Promise.allSettled(pendingEager);
+  }
+
   let totalPrefetched = 0;
+  for (const dataUrl of eagerCache.values()) {
+    totalPrefetched += dataUrl.length;
+  }
   const pageOrigin = window.location.origin;
 
   const domImgs = Array.from(doc.querySelectorAll('img')) as HTMLImageElement[];
@@ -49,6 +62,13 @@ async function prefetchAccessiblePageImages(conversation: Conversation, doc: Doc
   for (const asset of conversation.assets) {
     if (asset.kind !== 'image' || !asset.sourceUrl) continue;
     if (asset.sourceUrl.startsWith('data:')) continue;
+
+    const cached = eagerCache.get(asset.sourceUrl);
+    if (cached) {
+      asset.prefetchedDataUrl = cached;
+      continue;
+    }
+
     if (totalPrefetched >= MAX_TOTAL_PREFETCH_BYTES) break;
 
     const url = asset.sourceUrl;
@@ -90,7 +110,10 @@ export default defineContentScript({
   matches: ['https://chatgpt.com/*', 'https://chat.openai.com/*'],
   runAt: 'document_idle',
   main() {
-    chrome.runtime.onMessage.addListener(
+    const ext = getExtensionApi();
+    if (!ext) return;
+
+    ext.runtime.onMessage.addListener(
       (
         msg: ExtensionMessage,
         _sender: chrome.runtime.MessageSender,
@@ -100,11 +123,62 @@ export default defineContentScript({
           return false;
         }
 
+        const eagerCache = new Map<string, string>();
+        const eagerStarted = new Set<string>();
+        const pendingEager: Promise<void>[] = [];
+        let eagerTotalBytes = 0;
+        const pageOrigin = window.location.origin;
+
+        const onImageObserved = (url: string, liveImg?: HTMLImageElement) => {
+          if (!url || url.startsWith('data:') || eagerStarted.has(url)) return;
+          if (eagerTotalBytes >= MAX_TOTAL_PREFETCH_BYTES) return;
+          const isBlob = url.startsWith('blob:');
+          const isSameOrigin = isSameOriginUrl(url, pageOrigin);
+          if (!isBlob && !isSameOrigin && !liveImg) return;
+
+          eagerStarted.add(url);
+          const task = (async () => {
+            if (isBlob || isSameOrigin) {
+              try {
+                const resp = await fetch(url, { credentials: isSameOrigin ? 'include' : 'omit' });
+                if (resp.ok) {
+                  const blob = await resp.blob();
+                  if (
+                    blob.size > 0 &&
+                    blob.size <= MAX_SINGLE_PREFETCH_BYTES &&
+                    eagerTotalBytes + blob.size <= MAX_TOTAL_PREFETCH_BYTES
+                  ) {
+                    const dataUrl = await blobToDataUrl(blob);
+                    eagerCache.set(url, dataUrl);
+                    eagerTotalBytes += dataUrl.length;
+                    return;
+                  }
+                }
+              } catch {
+                // Fall back to canvas below
+              }
+            }
+            if (liveImg) {
+              const dataUrl = captureRenderedImgViaCanvas(liveImg);
+              if (
+                dataUrl &&
+                dataUrl.length <= MAX_SINGLE_PREFETCH_BYTES * 1.4 &&
+                eagerTotalBytes + dataUrl.length <= MAX_TOTAL_PREFETCH_BYTES
+              ) {
+                eagerCache.set(url, dataUrl);
+                eagerTotalBytes += dataUrl.length;
+              }
+            }
+          })();
+          pendingEager.push(task);
+        };
+
         extractConversationFromDocument(document, window.location.href, {
           autoScrollToLoad: msg.autoScrollToLoad,
-          maxScrollSteps: 360,
-          scrollDelayMs: 140,
-          maxScrollDurationMs: 45_000,
+          maxScrollSteps: 400,
+          scrollDelayMs: 120,
+          maxScrollDurationMs: 50_000,
+          onImageObserved,
         })
           .then(async (conversation) => {
             if (conversation.messages.length === 0) {
@@ -113,7 +187,7 @@ export default defineContentScript({
                 conversation.extraction?.warnings ?? [],
               );
             } else if (conversation.assets.length > 0) {
-              await prefetchAccessiblePageImages(conversation, document);
+              await prefetchAccessiblePageImages(conversation, document, eagerCache, pendingEager);
             }
             sendResponse({ ok: true, conversation });
           })

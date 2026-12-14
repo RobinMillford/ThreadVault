@@ -186,24 +186,27 @@ export function isFaviconOrTinyUiImage(input: UiImageCheckInput): boolean {
   }
 
   const cls = (input.className ?? '').toLowerCase();
+  const nw = input.naturalWidth ?? 0;
+  const nh = input.naturalHeight ?? 0;
+  const w = input.width ?? 0;
+  const h = input.height ?? 0;
+
   if (
     /\bfavicon\b/.test(cls) ||
     /\bavatar\b/.test(cls) ||
     /\bicon\b/.test(cls)
   ) {
-    if ((input.naturalWidth ?? 0) <= 48 && (input.naturalHeight ?? 0) <= 48) {
+    const hasNaturalDims = nw > 0 || nh > 0;
+    const hasLayoutDims = w > 0 || h > 0;
+    if ((hasNaturalDims && nw <= 48 && nh <= 48) || (!hasNaturalDims && hasLayoutDims && w <= 48 && h <= 48)) {
       return true;
     }
   }
 
-  const nw = input.naturalWidth ?? 0;
-  const nh = input.naturalHeight ?? 0;
   if (nw > 0 && nh > 0 && nw <= 32 && nh <= 32) {
     return true;
   }
 
-  const w = input.width ?? 0;
-  const h = input.height ?? 0;
   if (w > 0 && h > 0 && w <= 32 && h <= 32) {
     return true;
   }

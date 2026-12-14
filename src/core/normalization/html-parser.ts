@@ -194,7 +194,7 @@ function collectInlinesFromDom(
   if (el.classList.contains('katex-html')) {
     return [];
   }
-  if (el.classList.contains('tv-katex-inline') || el.classList.contains('katex')) {
+  if (el.classList.contains('tv-katex-inline') || el.classList.contains('katex') || tag === 'math') {
     const tex =
       el.getAttribute('data-tv-latex')?.trim() ??
       el.querySelector('annotation[encoding="application/x-tex"]')?.textContent?.trim() ??

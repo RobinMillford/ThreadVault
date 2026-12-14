@@ -699,4 +699,123 @@ describe('ChatGPT DOM Adapter', () => {
     expect(conv.assets[0]?.sourceUrl).toContain('data:image/svg+xml;charset=utf-8,');
     expect(conv.assets[1]?.sourceUrl).toContain('data:image/svg+xml;charset=utf-8,');
   });
+
+  it('captures image-only blob: user turns, PDF attachment buttons, Canvas/ProseMirror bodies, and filters empty sibling role stubs', async () => {
+    const html = `
+      <html><head><title>Attachments & Canvas | ChatGPT</title></head><body><main>
+        <article data-testid="conversation-turn-1">
+          <div data-message-author-role="user" data-message-id="u-blob-only">
+            <button type="button">
+              <img src="blob:https://chatgpt.com/abc-123-def" alt="User attachment" />
+            </button>
+          </div>
+        </article>
+        <article data-testid="conversation-turn-2">
+          <div data-message-author-role="assistant"></div>
+          <div data-message-author-role="assistant" data-message-id="a-canvas">
+            <div class="markdown"><p>Clarification regarding enrolment</p></div>
+            <div data-testid="canvas-card">
+              <div>Clarification regarding enrolment</div>
+              <div class="ProseMirror" contenteditable="true">
+                <p>Wait for visa issuance before completing formal university enrolment.</p>
+              </div>
+            </div>
+          </div>
+        </article>
+        <article data-testid="conversation-turn-3">
+          <div data-message-author-role="user" data-message-id="u-pdf-only">
+            <button type="button" data-testid="attachment-chip">
+              <div>offer_letter.pdf</div>
+              <div>PDF</div>
+            </button>
+          </div>
+        </article>
+        <article data-testid="conversation-turn-4">
+          <div data-message-author-role="assistant" data-message-id="a-placeholder-safe">
+            <div data-testid="response-placeholder-wrapper">
+              <div class="markdown"><p>Your offer letter is valid for Summer Semester 2027.</p></div>
+            </div>
+          </div>
+        </article>
+      </main></body></html>
+    `;
+    const doc = new DOMParser().parseFromString(html, 'text/html');
+    const conv = await extractConversationFromDocument(doc, 'https://chatgpt.com/c/att-1');
+
+    expect(conv.messages).toHaveLength(4);
+    expect(conv.messages[0]?.role).toBe('user');
+    expect(conv.messages[0]?.blocks.some((b) => b.type === 'image' && b.src === 'blob:https://chatgpt.com/abc-123-def')).toBe(true);
+
+    expect(conv.messages[1]?.role).toBe('assistant');
+    expect(conv.messages[1]?.rawText).toContain('Wait for visa issuance before completing formal university enrolment.');
+    // Repeated Canvas title should be deduplicated
+    expect(conv.messages[1]?.rawText?.match(/Clarification regarding enrolment/g)?.length).toBe(1);
+
+    expect(conv.messages[2]?.role).toBe('user');
+    expect(conv.messages[2]?.rawText).toContain('offer_letter.pdf');
+
+    expect(conv.messages[3]?.role).toBe('assistant');
+    expect(conv.messages[3]?.rawText).toContain('Summer Semester 2027');
+  });
+
+  it('preserves strict top-to-bottom chronological order during virtualized scroll sweeps even without numeric turnIndex', async () => {
+    const html = `
+      <html><head><title>No TurnIndex Virtual Scroll | ChatGPT</title></head><body>
+        <div id="scroller" class="overflow-y-auto">
+          <main id="thread"></main>
+        </div>
+      </body></html>
+    `;
+    const doc = new DOMParser().parseFromString(html, 'text/html');
+    const scroller = doc.getElementById('scroller') as HTMLElement;
+    const thread = doc.getElementById('thread')!;
+
+    const renderWindow = (top: number) => {
+      if (top < 600) {
+        thread.innerHTML = `
+          <article data-testid="turn-uuid-a"><div data-message-author-role="user" data-message-id="m1"><div class="whitespace-pre-wrap">First prompt</div></div></article>
+          <article data-testid="turn-uuid-b"><div data-message-author-role="assistant" data-message-id="m2"><div class="markdown"><p>First reply</p></div></div></article>
+        `;
+      } else if (top < 1300) {
+        thread.innerHTML = `
+          <article data-testid="turn-uuid-c"><div data-message-author-role="user" data-message-id="m3"><div class="whitespace-pre-wrap">Middle prompt</div></div></article>
+          <article data-testid="turn-uuid-d"><div data-message-author-role="assistant" data-message-id="m4"><div class="markdown"><p>Middle reply</p></div></div></article>
+        `;
+      } else {
+        thread.innerHTML = `
+          <article data-testid="turn-uuid-e"><div data-message-author-role="user" data-message-id="m5"><div class="whitespace-pre-wrap">Last prompt</div></div></article>
+          <article data-testid="turn-uuid-f"><div data-message-author-role="assistant" data-message-id="m6"><div class="markdown"><p>Last reply</p></div></div></article>
+        `;
+      }
+    };
+
+    let currentTop = 1800;
+    Object.defineProperty(scroller, 'clientHeight', { value: 600, configurable: true });
+    Object.defineProperty(scroller, 'scrollHeight', { value: 2400, configurable: true });
+    Object.defineProperty(scroller, 'scrollTop', {
+      get: () => currentTop,
+      set: (val: number) => {
+        currentTop = val;
+        renderWindow(currentTop);
+      },
+      configurable: true,
+    });
+    renderWindow(currentTop);
+
+    const conv = await extractConversationFromDocument(doc, 'https://chatgpt.com/c/no-idx-virt', {
+      autoScrollToLoad: true,
+      maxScrollSteps: 30,
+      scrollDelayMs: 0,
+    });
+
+    expect(conv.messages.map((m) => m.id)).toEqual(['m1', 'm2', 'm3', 'm4', 'm5', 'm6']);
+    expect(conv.messages.map((m) => m.rawText?.trim())).toEqual([
+      'First prompt',
+      'First reply',
+      'Middle prompt',
+      'Middle reply',
+      'Last prompt',
+      'Last reply',
+    ]);
+  });
 });

@@ -23,6 +23,7 @@ import type {
 } from '../../src/services/messages';
 import { listConversations, saveConversation } from '../../src/storage/conversations';
 import { getJob, listJobs, loadSettings, saveSettings } from '../../src/storage/jobs';
+import { getExtensionApi } from '../../src/utils/ext-api';
 
 const TERMINAL_STAGES = new Set(['completed', 'failed', 'cancelled']);
 const EXCLUDED_STORAGE_KEY = 'threadvault_excluded_msgs_v1';
@@ -291,7 +292,9 @@ export function App() {
 
   useEffect(() => {
     void refreshState();
-    chrome.runtime.sendMessage({ type: 'BG_RECOVER_JOBS' } satisfies ExtensionMessage).catch(() => undefined);
+    getExtensionApi()
+      ?.runtime.sendMessage({ type: 'BG_RECOVER_JOBS' } satisfies ExtensionMessage)
+      .catch(() => undefined);
   }, []);
 
   useEffect(() => {
@@ -334,7 +337,9 @@ export function App() {
     setStatusError(null);
     setBusyAction('capture');
     try {
-      const res = (await chrome.runtime.sendMessage({
+      const ext = getExtensionApi();
+      if (!ext) throw new Error('Extension runtime API unavailable.');
+      const res = (await ext.runtime.sendMessage({
         type: 'BG_EXTRACT_ACTIVE_TAB',
         autoScrollToLoad: autoScroll,
       } satisfies ExtensionMessage)) as ExtractResponse;
@@ -401,7 +406,9 @@ export function App() {
             : {}),
         },
       };
-      const res = (await chrome.runtime.sendMessage({
+      const ext = getExtensionApi();
+      if (!ext) throw new Error('Extension runtime API unavailable.');
+      const res = (await ext.runtime.sendMessage({
         type: 'BG_START_EXPORT',
         conversationId: selectedConversation.id,
         settings: effectiveSettings,
@@ -420,7 +427,7 @@ export function App() {
   }
 
   async function handleCancelJob(jobId: string) {
-    await chrome.runtime.sendMessage({
+    await getExtensionApi()?.runtime.sendMessage({
       type: 'BG_CANCEL_EXPORT',
       jobId,
     } satisfies ExtensionMessage);
@@ -430,7 +437,9 @@ export function App() {
 
   async function handleResumeOrRetryJob(jobId: string) {
     setStatusError(null);
-    const res = (await chrome.runtime.sendMessage({
+    const ext = getExtensionApi();
+    if (!ext) return;
+    const res = (await ext.runtime.sendMessage({
       type: 'BG_RESUME_EXPORT',
       jobId,
     } satisfies ExtensionMessage)) as JobControlResponse;
@@ -444,7 +453,9 @@ export function App() {
 
   async function handleDownloadJob(jobId: string) {
     setStatusError(null);
-    const res = (await chrome.runtime.sendMessage({
+    const ext = getExtensionApi();
+    if (!ext) return;
+    const res = (await ext.runtime.sendMessage({
       type: 'BG_DOWNLOAD_JOB',
       jobId,
     } satisfies ExtensionMessage)) as JobControlResponse;

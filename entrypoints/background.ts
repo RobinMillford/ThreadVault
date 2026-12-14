@@ -8,18 +8,19 @@ import type {
 } from '../src/services/messages';
 import { getConversation, saveConversation } from '../src/storage/conversations';
 import { createJob, getJob, getRecoverableJobs, updateJob } from '../src/storage/jobs';
+import { getExtensionApi } from '../src/utils/ext-api';
 import { makeId } from '../src/utils/hash';
 import { log } from '../src/utils/logger';
 
 let creatingOffscreen: Promise<void> | null = null;
 
-async function ensureOffscreenDocument(): Promise<void> {
-  const offscreenUrl = chrome.runtime.getURL('offscreen.html');
+async function ensureOffscreenDocument(ext: typeof chrome): Promise<void> {
+  const offscreenUrl = ext.runtime.getURL('offscreen.html');
 
   // Check if already open via chrome.runtime.getContexts when available
-  if (typeof chrome.runtime.getContexts === 'function') {
-    const existing = await chrome.runtime.getContexts({
-      contextTypes: [chrome.runtime.ContextType.OFFSCREEN_DOCUMENT],
+  if (typeof ext.runtime.getContexts === 'function') {
+    const existing = await ext.runtime.getContexts({
+      contextTypes: [ext.runtime.ContextType.OFFSCREEN_DOCUMENT],
       documentUrls: [offscreenUrl],
     });
     if (existing.length > 0) return;
@@ -30,10 +31,10 @@ async function ensureOffscreenDocument(): Promise<void> {
     return;
   }
 
-  creatingOffscreen = chrome.offscreen
+  creatingOffscreen = ext.offscreen
     .createDocument({
       url: 'offscreen.html',
-      reasons: [chrome.offscreen.Reason.WORKERS, chrome.offscreen.Reason.BLOBS],
+      reasons: [ext.offscreen.Reason.WORKERS, ext.offscreen.Reason.BLOBS],
       justification:
         'Compile Typst WebAssembly PDFs, process large conversations, and create download Blobs locally.',
     })
@@ -50,9 +51,15 @@ async function ensureOffscreenDocument(): Promise<void> {
   await creatingOffscreen;
 }
 
-async function triggerDownloadsForJob(jobId: string): Promise<void> {
-  await ensureOffscreenDocument();
-  const prep = (await chrome.runtime.sendMessage({
+async function triggerDownloadsForJob(ext: typeof chrome, jobId: string): Promise<void> {
+  if (import.meta.env.FIREFOX) {
+    const { triggerDirectDownloadsForJob } = await import('../src/services/background-direct-runner');
+    await triggerDirectDownloadsForJob(ext, jobId);
+    return;
+  }
+
+  await ensureOffscreenDocument(ext);
+  const prep = (await ext.runtime.sendMessage({
     type: 'OFFSCREEN_PREPARE_DOWNLOADS',
     jobId,
   } satisfies ExtensionMessage)) as PrepareDownloadsResponse;
@@ -69,7 +76,7 @@ async function triggerDownloadsForJob(jobId: string): Promise<void> {
   const updatedFiles = [...job.generatedFiles];
   for (const item of prep.items) {
     try {
-      const downloadId = await chrome.downloads.download({
+      const downloadId = await ext.downloads.download({
         url: item.blobUrl,
         filename: `ThreadVault/${item.filename}`,
         saveAs: false,
@@ -79,7 +86,7 @@ async function triggerDownloadsForJob(jobId: string): Promise<void> {
     } finally {
       // Allow Chrome Downloads manager a moment to read the Blob URL before revoking
       setTimeout(() => {
-        chrome.runtime
+        ext.runtime
           .sendMessage({
             type: 'OFFSCREEN_REVOKE_BLOB_URL',
             url: item.blobUrl,
@@ -96,20 +103,26 @@ async function triggerDownloadsForJob(jobId: string): Promise<void> {
   });
 }
 
-async function dispatchJobToOffscreen(jobId: string): Promise<void> {
-  await ensureOffscreenDocument();
-  await chrome.runtime.sendMessage({
+async function dispatchJobToRunner(ext: typeof chrome, jobId: string): Promise<void> {
+  if (import.meta.env.FIREFOX) {
+    const { dispatchDirectJob } = await import('../src/services/background-direct-runner');
+    dispatchDirectJob(ext, jobId);
+    return;
+  }
+
+  await ensureOffscreenDocument(ext);
+  await ext.runtime.sendMessage({
     type: 'OFFSCREEN_RUN_JOB',
     jobId,
   } satisfies ExtensionMessage);
 }
 
-async function recoverInterruptedJobs(): Promise<void> {
+async function recoverInterruptedJobs(ext: typeof chrome): Promise<void> {
   try {
     const recoverable = await getRecoverableJobs();
     for (const job of recoverable) {
       log('info', 'background', `Recovering interrupted export job ${job.id} from stage ${job.stage}`);
-      await dispatchJobToOffscreen(job.id);
+      await dispatchJobToRunner(ext, job.id);
     }
   } catch (err) {
     log('error', 'background', 'Failed recovering interrupted jobs', err);
@@ -117,22 +130,25 @@ async function recoverInterruptedJobs(): Promise<void> {
 }
 
 export default defineBackground(() => {
-  chrome.runtime.onStartup.addListener(() => {
-    void recoverInterruptedJobs();
+  const ext = getExtensionApi();
+  if (!ext) return;
+
+  ext.runtime.onStartup.addListener(() => {
+    void recoverInterruptedJobs(ext);
   });
 
-  chrome.runtime.onInstalled.addListener(() => {
-    void recoverInterruptedJobs();
+  ext.runtime.onInstalled.addListener(() => {
+    void recoverInterruptedJobs(ext);
   });
 
-  chrome.runtime.onMessage.addListener(
+  ext.runtime.onMessage.addListener(
     (
       msg: ExtensionMessage,
       _sender: chrome.runtime.MessageSender,
       sendResponse: (res: ExtractResponse | JobControlResponse) => void,
     ) => {
       if (msg?.type === 'BG_EXTRACT_ACTIVE_TAB') {
-        chrome.tabs
+        ext.tabs
           .query({ active: true, currentWindow: true })
           .then(async (tabs) => {
             const tab = tabs[0];
@@ -144,7 +160,7 @@ export default defineBackground(() => {
                 'Active tab is not a ChatGPT conversation page. Open a ChatGPT tab or import an archive file below.',
               );
             }
-            const res = (await chrome.tabs.sendMessage(tab.id, {
+            const res = (await ext.tabs.sendMessage(tab.id, {
               type: 'CONTENT_EXTRACT_CONVERSATION',
               autoScrollToLoad: msg.autoScrollToLoad,
             } satisfies ExtensionMessage)) as ExtractResponse;
@@ -205,7 +221,7 @@ export default defineBackground(() => {
             updatedAt: now,
           };
           await createJob(job);
-          await dispatchJobToOffscreen(jobId);
+          await dispatchJobToRunner(ext, jobId);
           sendResponse({ ok: true, jobId });
         })().catch((err) => {
           sendResponse({
@@ -219,13 +235,18 @@ export default defineBackground(() => {
       if (msg?.type === 'BG_CANCEL_EXPORT') {
         updateJob(msg.jobId, { stage: 'cancelled' })
           .then(async () => {
-            await ensureOffscreenDocument().catch(() => undefined);
-            await chrome.runtime
-              .sendMessage({
-                type: 'OFFSCREEN_CANCEL_JOB',
-                jobId: msg.jobId,
-              } satisfies ExtensionMessage)
-              .catch(() => undefined);
+            if (import.meta.env.FIREFOX) {
+              const { cancelDirectJob } = await import('../src/services/background-direct-runner');
+              cancelDirectJob(msg.jobId);
+            } else {
+              await ensureOffscreenDocument(ext).catch(() => undefined);
+              await ext.runtime
+                .sendMessage({
+                  type: 'OFFSCREEN_CANCEL_JOB',
+                  jobId: msg.jobId,
+                } satisfies ExtensionMessage)
+                .catch(() => undefined);
+            }
             sendResponse({ ok: true, jobId: msg.jobId });
           })
           .catch((err) => {
@@ -246,7 +267,7 @@ export default defineBackground(() => {
               retryCount: job.retryCount + 1,
               errorDetails: undefined,
             });
-            await dispatchJobToOffscreen(msg.jobId);
+            await dispatchJobToRunner(ext, msg.jobId);
             sendResponse({ ok: true, jobId: msg.jobId });
           })
           .catch((err) => {
@@ -259,7 +280,7 @@ export default defineBackground(() => {
       }
 
       if (msg?.type === 'BG_DOWNLOAD_JOB') {
-        triggerDownloadsForJob(msg.jobId)
+        triggerDownloadsForJob(ext, msg.jobId)
           .then(() => sendResponse({ ok: true, jobId: msg.jobId }))
           .catch((err) => {
             sendResponse({
@@ -271,7 +292,7 @@ export default defineBackground(() => {
       }
 
       if (msg?.type === 'BG_RECOVER_JOBS') {
-        recoverInterruptedJobs()
+        recoverInterruptedJobs(ext)
           .then(() => sendResponse({ ok: true }))
           .catch((err) => {
             sendResponse({
