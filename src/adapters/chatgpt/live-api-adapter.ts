@@ -40,6 +40,17 @@ function getDeviceIdCookie(doc: Document): string | undefined {
   }
 }
 
+function getAccountIdCookie(doc: Document): string | undefined {
+  try {
+    const m = doc.cookie.match(/(?:^|;\s*)_account=([^;]+)/);
+    const val = m?.[1] ? decodeURIComponent(m[1]).trim() : undefined;
+    if (!val || val === 'personal' || val === 'default') return undefined;
+    return val;
+  } catch {
+    return undefined;
+  }
+}
+
 async function fetchWithTimeout(
   fetcher: typeof fetch,
   url: string,
@@ -137,11 +148,13 @@ export async function extractConversationViaLiveApi(
   }
 
   const deviceId = getDeviceIdCookie(doc);
+  const cookieAccountId = getAccountIdCookie(doc);
   const commonHeaders: Record<string, string> = {
     ...(deviceId ? { 'oai-device-id': deviceId } : {}),
   };
 
   let accessToken: string | undefined;
+  let accountId: string | undefined = cookieAccountId;
   let rawPayload: RawChatGptConversation | undefined;
 
   try {
@@ -153,11 +166,20 @@ export async function extractConversationViaLiveApi(
         8000,
       );
       if (!sessionResp.ok) return null;
-      const sessionJson = (await sessionResp.json()) as { accessToken?: unknown };
+      const sessionJson = (await sessionResp.json()) as {
+        accessToken?: unknown;
+        account?: { id?: unknown };
+      };
       if (typeof sessionJson.accessToken !== 'string' || !sessionJson.accessToken) {
         return null;
       }
       accessToken = sessionJson.accessToken;
+      if (typeof sessionJson.account?.id === 'string' && sessionJson.account.id.trim()) {
+        const sessionAccountId = sessionJson.account.id.trim();
+        if (sessionAccountId !== 'personal' && sessionAccountId !== 'default') {
+          accountId = sessionAccountId;
+        }
+      }
 
       const convResp = await fetchWithTimeout(
         fetcher,
@@ -166,6 +188,7 @@ export async function extractConversationViaLiveApi(
           credentials: 'include',
           headers: {
             ...commonHeaders,
+            ...(accountId ? { 'ChatGPT-Account-Id': accountId } : {}),
             Authorization: `Bearer ${accessToken}`,
           },
         },
@@ -203,6 +226,7 @@ export async function extractConversationViaLiveApi(
   const domImgs = Array.from(doc.querySelectorAll('img')) as HTMLImageElement[];
   const authHeaders: Record<string, string> = {
     ...commonHeaders,
+    ...(accountId ? { 'ChatGPT-Account-Id': accountId } : {}),
     ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
   };
 

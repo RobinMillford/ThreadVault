@@ -293,6 +293,93 @@ function finalizeTurnExtraction(result: {
   };
 }
 
+const EXPLICIT_ROLE_SELECTOR =
+  'div[data-message-author-role], [data-message-author-role], li[data-message-role], [data-message-role], [data-turn="user"], [data-turn="assistant"], [data-chatgpt-search-unit-key$=":user"], [data-chatgpt-search-unit-key$=":assistant"]';
+
+function expandTurnWrapperToTurns(
+  wrapper: Element,
+  defaultRoleFallback: MessageRole,
+): AdapterTurnElement[] {
+  const testId = wrapper.getAttribute('data-testid') ?? '';
+  const turnMatch = testId.match(/conversation-turn-(\d+)/);
+  const turnIndex = turnMatch ? Number(turnMatch[1]) : undefined;
+
+  const roleNodes = filterOutNestedElements(
+    Array.from(wrapper.querySelectorAll(EXPLICIT_ROLE_SELECTOR)),
+  );
+  if (roleNodes.length === 1) {
+    const rn = roleNodes[0]!;
+    const { role, authorRole } = inferRoleFromElement(rn, 'other');
+    const msgId =
+      rn.getAttribute('data-message-id') ??
+      wrapper.getAttribute('data-message-id') ??
+      undefined;
+    const modelSlug = rn.getAttribute('data-message-model-slug') ?? undefined;
+    const ts =
+      wrapper.querySelector('time[datetime]')?.getAttribute('datetime') ??
+      rn.querySelector('time[datetime]')?.getAttribute('datetime') ??
+      undefined;
+    return [
+      {
+        element: wrapper,
+        turnIndex,
+        testId: testId || undefined,
+        messageId: msgId,
+        role,
+        authorRole,
+        modelSlug,
+        timestamp: ts,
+      },
+    ];
+  }
+  if (roleNodes.length > 1) {
+    const nonEmptyRoleNodes = roleNodes.filter((rn) => {
+      const txt = (rn.textContent ?? '').replace(/\s+/g, ' ').trim();
+      return (
+        txt.length > 0 ||
+        Boolean(
+          rn.querySelector(
+            'img, pre, table, math, canvas, svg, [data-testid*="canvas"], [data-testid*="artifact"]',
+          ),
+        )
+      );
+    });
+    const activeRoleNodes = nonEmptyRoleNodes.length > 0 ? nonEmptyRoleNodes : roleNodes;
+    return activeRoleNodes.map((rn, subIdx) => {
+      const { role, authorRole } = inferRoleFromElement(rn, 'other');
+      const msgId = rn.getAttribute('data-message-id') ?? undefined;
+      const modelSlug = rn.getAttribute('data-message-model-slug') ?? undefined;
+      const ts =
+        wrapper.querySelector('time[datetime]')?.getAttribute('datetime') ??
+        rn.querySelector('time[datetime]')?.getAttribute('datetime') ??
+        undefined;
+      return {
+        element: activeRoleNodes.length === 1 ? wrapper : rn,
+        turnIndex,
+        testId: testId ? (activeRoleNodes.length === 1 ? testId : `${testId}#sub-${subIdx}`) : undefined,
+        messageId: msgId,
+        role,
+        authorRole,
+        modelSlug,
+        timestamp: ts,
+      };
+    });
+  }
+  const { role, authorRole } = inferRoleFromElement(wrapper, defaultRoleFallback);
+  return [
+    {
+      element: wrapper,
+      turnIndex,
+      testId: testId || undefined,
+      messageId: wrapper.getAttribute('data-message-id') ?? undefined,
+      role,
+      authorRole,
+      modelSlug: wrapper.getAttribute('data-message-model-slug') ?? undefined,
+      timestamp: wrapper.querySelector('time[datetime]')?.getAttribute('datetime') ?? undefined,
+    },
+  ];
+}
+
 function extractTurnsFromDom(doc: Document): {
   turns: AdapterTurnElement[];
   strategy: string;
@@ -311,8 +398,7 @@ function extractTurnsFromDom(doc: Document): {
   ).filter((el) => !isNonTurnWrapperContainer(el) && !isIgnoredChromeContainer(el));
   const turnWrappers = filterOutNestedElements(rawTurnWrappers);
 
-  const explicitRoleSelector =
-    'div[data-message-author-role], [data-message-author-role], li[data-message-role], [data-message-role], [data-turn="user"], [data-turn="assistant"], [data-chatgpt-search-unit-key$=":user"], [data-chatgpt-search-unit-key$=":assistant"]';
+  const explicitRoleSelector = EXPLICIT_ROLE_SELECTOR;
   const explicitRoleEls = filterOutNestedElements(
     Array.from(searchScope.querySelectorAll(explicitRoleSelector)).filter(
       (el) => !isIgnoredChromeContainer(el),
@@ -352,74 +438,9 @@ function extractTurnsFromDom(doc: Document): {
     const turns: AdapterTurnElement[] = [];
 
     for (const wrapper of orderedRoots) {
-      const testId = wrapper.getAttribute('data-testid') ?? '';
-      const turnMatch = testId.match(/conversation-turn-(\d+)/);
-      const turnIndex = turnMatch ? Number(turnMatch[1]) : undefined;
-
-      const roleNodes = filterOutNestedElements(
-        Array.from(wrapper.querySelectorAll(explicitRoleSelector)),
+      turns.push(
+        ...expandTurnWrapperToTurns(wrapper, turns.length % 2 === 0 ? 'user' : 'assistant'),
       );
-      if (roleNodes.length === 1) {
-        const rn = roleNodes[0]!;
-        const { role, authorRole } = inferRoleFromElement(rn, 'other');
-        const msgId =
-          rn.getAttribute('data-message-id') ??
-          wrapper.getAttribute('data-message-id') ??
-          undefined;
-        const modelSlug = rn.getAttribute('data-message-model-slug') ?? undefined;
-        const ts =
-          wrapper.querySelector('time[datetime]')?.getAttribute('datetime') ??
-          rn.querySelector('time[datetime]')?.getAttribute('datetime') ??
-          undefined;
-        turns.push({
-          element: wrapper,
-          turnIndex,
-          testId: testId || undefined,
-          messageId: msgId,
-          role,
-          authorRole,
-          modelSlug,
-          timestamp: ts,
-        });
-      } else if (roleNodes.length > 1) {
-        const nonEmptyRoleNodes = roleNodes.filter((rn) => {
-          const txt = (rn.textContent ?? '').replace(/\s+/g, ' ').trim();
-          return txt.length > 0 || Boolean(rn.querySelector('img, pre, table, math, canvas, svg, [data-testid*="canvas"], [data-testid*="artifact"]'));
-        });
-        const activeRoleNodes = nonEmptyRoleNodes.length > 0 ? nonEmptyRoleNodes : roleNodes;
-        activeRoleNodes.forEach((rn, subIdx) => {
-          const { role, authorRole } = inferRoleFromElement(rn, 'other');
-          const msgId =
-            rn.getAttribute('data-message-id') ??
-            undefined;
-          const modelSlug = rn.getAttribute('data-message-model-slug') ?? undefined;
-          const ts =
-            wrapper.querySelector('time[datetime]')?.getAttribute('datetime') ??
-            rn.querySelector('time[datetime]')?.getAttribute('datetime') ??
-            undefined;
-          turns.push({
-            element: activeRoleNodes.length === 1 ? wrapper : rn,
-            turnIndex,
-            testId: testId ? (activeRoleNodes.length === 1 ? testId : `${testId}#sub-${subIdx}`) : undefined,
-            messageId: msgId,
-            role,
-            authorRole,
-            modelSlug,
-            timestamp: ts,
-          });
-        });
-      } else {
-        const { role, authorRole } = inferRoleFromElement(wrapper, turns.length % 2 === 0 ? 'user' : 'assistant');
-        turns.push({
-          element: wrapper,
-          turnIndex,
-          testId: testId || undefined,
-          messageId: wrapper.getAttribute('data-message-id') ?? undefined,
-          role,
-          authorRole,
-          timestamp: wrapper.querySelector('time[datetime]')?.getAttribute('datetime') ?? undefined,
-        });
-      }
     }
     return finalizeTurnExtraction({ turns, strategy: 'turn-articles-v3', isHeuristicFallback: false, warnings });
   }
@@ -1819,7 +1840,226 @@ export async function extractConversationFromDocument(
     }
   };
 
-  const collectDomSnapshot = (phase: 'initial' | 'up' | 'down' | 'restore' = 'initial'): number => {
+  let currentSweepPhase: 'initial' | 'up' | 'down' | 'gap' | 'restore' = 'initial';
+
+  const insertRecordIntoAccumulated = (
+    newRec: AccumulatedTurnRecord,
+    phase: 'initial' | 'up' | 'down' | 'gap' | 'restore',
+    currentScrollTop: number,
+    snapTurns?: AdapterTurnElement[],
+    snapKeys?: string[],
+    snapIdx?: number,
+  ) => {
+    let inserted = false;
+    if (snapKeys && typeof snapIdx === 'number') {
+      for (let afterIdx = snapIdx - 1; afterIdx >= 0; afterIdx--) {
+        const prevKey = snapKeys[afterIdx];
+        if (!prevKey) continue;
+        const accIdx = accumulated.findIndex((r) => r.key === prevKey);
+        if (accIdx >= 0) {
+          accumulated.splice(accIdx + 1, 0, newRec);
+          inserted = true;
+          break;
+        }
+      }
+    }
+    if (!inserted && snapTurns && typeof snapIdx === 'number') {
+      const remainingKeys = snapTurns
+        .slice(snapIdx + 1)
+        .map((t) => keyByElement.get(t.element))
+        .filter((k): k is string => Boolean(k));
+      let earliestNextPos = -1;
+      for (const rk of remainingKeys) {
+        const pos = accumulated.findIndex((r) => r.key === rk);
+        if (pos >= 0 && (earliestNextPos === -1 || pos < earliestNextPos)) {
+          earliestNextPos = pos;
+        }
+      }
+      if (earliestNextPos >= 0) {
+        accumulated.splice(earliestNextPos, 0, newRec);
+        inserted = true;
+      }
+    }
+    if (!inserted) {
+      if (phase === 'up' || phase === 'gap') {
+        const lowerIdx = accumulated.findIndex((r) => {
+          if (newRec.turnIndex !== undefined && r.turnIndex !== undefined) {
+            return r.turnIndex > newRec.turnIndex;
+          }
+          if (newRec.approxDocY !== undefined && r.approxDocY !== undefined) {
+            return r.approxDocY > newRec.approxDocY + 20;
+          }
+          return r.lastScrollTop > currentScrollTop + 20;
+        });
+        if (lowerIdx >= 0) {
+          accumulated.splice(lowerIdx, 0, newRec);
+        } else {
+          accumulated.push(newRec);
+        }
+      } else {
+        accumulated.push(newRec);
+      }
+    }
+  };
+
+  const ingestTurnElement = (
+    turn: AdapterTurnElement,
+    phase: 'initial' | 'up' | 'down' | 'gap' | 'restore',
+    currentScrollTop: number,
+    strategy: string,
+    isHeuristicFallback: boolean,
+    snapTurns?: AdapterTurnElement[],
+    snapKeys?: string[],
+    snapIdx?: number,
+  ): string | undefined => {
+    const rawImgCount = turn.element.querySelectorAll('img').length;
+    const sourceLen = (turn.element.textContent?.length ?? 0) + rawImgCount * 100;
+    const docY = measureTurnDocY(turn.element, primaryScroll);
+
+    const cachedRec = findCachedRecordForTurn(turn, sourceLen, rawImgCount);
+    if (cachedRec) {
+      cachedRec.element = turn.element;
+      cachedRec.lastScrollTop = currentScrollTop;
+      if (docY !== undefined) cachedRec.approxDocY = docY;
+      keyByElement.set(turn.element, cachedRec.key);
+      if (snapKeys && !snapKeys.includes(cachedRec.key)) snapKeys.push(cachedRec.key);
+      if (phase === 'down' && snapKeys && typeof snapIdx === 'number') {
+        recordPhase2Key(cachedRec.key, snapKeys, snapIdx);
+      }
+      return cachedRec.key;
+    }
+
+    const existingElKey = keyByElement.get(turn.element);
+    const { blocks, citations, images } = extractDomMessageBody(
+      turn.element,
+      urlString,
+      turn.role,
+      options.onImageObserved,
+      doc,
+    );
+    const plain = blocksToPlainText(blocks);
+    const plainLen = plain.replace(/\s+/g, ' ').trim().length;
+    const textSig = buildContentSignature(turn.role, plain, images.length);
+    const matchedKey = existingElKey ?? findExistingKeyForTurn(turn, textSig, plainLen, images.length);
+
+    if (matchedKey && recordByKey.has(matchedKey)) {
+      const rec = recordByKey.get(matchedKey)!;
+      const wouldEraseWithEmpty = blocks.length === 0 && rec.blocks.length > 0;
+      const stillMountedDuplicate =
+        rec.element !== turn.element &&
+        doc.contains(rec.element) &&
+        (wouldEraseWithEmpty || (rec.blocks.length > 0 && sourceLen <= rec.sourceLength));
+      if (!stillMountedDuplicate && !wouldEraseWithEmpty) {
+        rec.element = turn.element;
+        rec.turnIndex = rec.turnIndex ?? turn.turnIndex;
+        rec.testId = rec.testId ?? turn.testId;
+        rec.messageId = rec.messageId ?? turn.messageId;
+        rec.sourceLength = sourceLen;
+        rec.rawImgCount = rawImgCount;
+        rec.plainLength = plainLen;
+        rec.textSignature = textSig;
+        rec.blocks = blocks;
+        rec.citations = citations;
+        rec.images = images;
+        rec.timestamp = rec.timestamp ?? turn.timestamp;
+        rec.modelSlug = rec.modelSlug ?? turn.modelSlug;
+        rec.lastScrollTop = currentScrollTop;
+        if (docY !== undefined) rec.approxDocY = docY;
+        keyByElement.set(turn.element, matchedKey);
+      }
+      if (snapKeys && !snapKeys.includes(matchedKey)) snapKeys.push(matchedKey);
+      if (phase === 'down' && snapKeys && typeof snapIdx === 'number') {
+        recordPhase2Key(matchedKey, snapKeys, snapIdx);
+      }
+      return matchedKey;
+    }
+
+    // During an active scroll sweep, don't commit an un-anchored empty stub without IDs
+    if (
+      (phase === 'up' || phase === 'down' || phase === 'gap') &&
+      blocks.length === 0 &&
+      images.length === 0 &&
+      !turn.messageId &&
+      !turn.testId &&
+      turn.turnIndex === undefined
+    ) {
+      return undefined;
+    }
+
+    const newKey = `dom_snap_${++nextSeq}`;
+    const newRec: AccumulatedTurnRecord = {
+      key: newKey,
+      element: turn.element,
+      turnIndex: turn.turnIndex,
+      testId: turn.testId,
+      messageId: turn.messageId,
+      role: turn.role,
+      authorRole: turn.authorRole,
+      modelSlug: turn.modelSlug,
+      timestamp: turn.timestamp,
+      strategy,
+      isHeuristicFallback,
+      textSignature: textSig,
+      plainLength: plainLen,
+      sourceLength: sourceLen,
+      rawImgCount,
+      blocks,
+      citations,
+      images,
+      discoveryOrder: nextSeq,
+      lastScrollTop: currentScrollTop,
+      approxDocY: docY,
+      seenInPhase2: phase === 'down',
+    };
+    keyByElement.set(turn.element, newKey);
+    recordByKey.set(newKey, newRec);
+    if (snapKeys) snapKeys.push(newKey);
+
+    insertRecordIntoAccumulated(newRec, phase, currentScrollTop, snapTurns, snapKeys, snapIdx);
+    if (phase === 'down' && snapKeys && typeof snapIdx === 'number') {
+      recordPhase2Key(newKey, snapKeys, snapIdx);
+    }
+    return newKey;
+  };
+
+  const harvestDetachedTurnNodes = (nodes: NodeList | Element[]) => {
+    const currentScrollTop = primaryScroll ? primaryScroll.scrollTop : 0;
+    const candidateSelector =
+      'article[data-testid^="conversation-turn-"], [data-testid^="conversation-turn-"], [data-message-author-role], [data-message-id]';
+
+    const visit = (node: Node) => {
+      if (node.nodeType !== 1) return;
+      const el = node as Element;
+      if (isIgnoredChromeContainer(el)) return;
+      const turnCandidates = el.matches(candidateSelector)
+        ? [el]
+        : Array.from(el.querySelectorAll(candidateSelector));
+      const unique = filterOutNestedElements(turnCandidates).filter(
+        (c) => !isNonTurnWrapperContainer(c) && !isIgnoredChromeContainer(c),
+      );
+      for (const turnEl of unique) {
+        if ((turnEl.textContent?.trim().length ?? 0) === 0 && turnEl.querySelectorAll('img').length === 0) {
+          continue;
+        }
+        for (const expandedTurn of expandTurnWrapperToTurns(turnEl, 'other')) {
+          ingestTurnElement(
+            expandedTurn,
+            currentSweepPhase,
+            currentScrollTop,
+            latestStrategy || 'mutation-harvest-v1',
+            latestHeuristic,
+          );
+        }
+      }
+    };
+
+    for (const n of Array.from(nodes)) {
+      visit(n);
+    }
+  };
+
+  const collectDomSnapshot = (phase: 'initial' | 'up' | 'down' | 'gap' | 'restore' = 'initial'): number => {
+    currentSweepPhase = phase;
     const snap = extractTurnsFromDom(doc);
     for (const w of snap.warnings) allWarnings.add(w);
     if (snap.turns.length > 0) {
@@ -1832,154 +2072,16 @@ export async function extractConversationFromDocument(
 
     for (let i = 0; i < snap.turns.length; i++) {
       const turn = snap.turns[i]!;
-      const rawImgCount = turn.element.querySelectorAll('img').length;
-      const sourceLen = (turn.element.textContent?.length ?? 0) + rawImgCount * 100;
-      const docY = measureTurnDocY(turn.element, primaryScroll);
-
-      const cachedRec = findCachedRecordForTurn(turn, sourceLen, rawImgCount);
-      if (cachedRec) {
-        cachedRec.element = turn.element;
-        cachedRec.lastScrollTop = currentScrollTop;
-        if (docY !== undefined) cachedRec.approxDocY = docY;
-        keyByElement.set(turn.element, cachedRec.key);
-        if (!snapKeys.includes(cachedRec.key)) snapKeys.push(cachedRec.key);
-        if (phase === 'down') recordPhase2Key(cachedRec.key, snapKeys, i);
-        continue;
-      }
-
-      const existingElKey = keyByElement.get(turn.element);
-      const { blocks, citations, images } = extractDomMessageBody(
-        turn.element,
-        urlString,
-        turn.role,
-        options.onImageObserved,
-        doc,
+      ingestTurnElement(
+        turn,
+        phase,
+        currentScrollTop,
+        snap.strategy,
+        snap.isHeuristicFallback,
+        snap.turns,
+        snapKeys,
+        i,
       );
-      const plain = blocksToPlainText(blocks);
-      const plainLen = plain.replace(/\s+/g, ' ').trim().length;
-      const textSig = buildContentSignature(turn.role, plain, images.length);
-      const matchedKey = existingElKey ?? findExistingKeyForTurn(turn, textSig, plainLen, images.length);
-
-      if (matchedKey && recordByKey.has(matchedKey)) {
-        const rec = recordByKey.get(matchedKey)!;
-        const wouldEraseWithEmpty = blocks.length === 0 && rec.blocks.length > 0;
-        const stillMountedDuplicate =
-          rec.element !== turn.element &&
-          doc.contains(rec.element) &&
-          (wouldEraseWithEmpty || (rec.blocks.length > 0 && sourceLen <= rec.sourceLength));
-        if (!stillMountedDuplicate && !wouldEraseWithEmpty) {
-          rec.element = turn.element;
-          rec.turnIndex = rec.turnIndex ?? turn.turnIndex;
-          rec.testId = rec.testId ?? turn.testId;
-          rec.messageId = rec.messageId ?? turn.messageId;
-          rec.sourceLength = sourceLen;
-          rec.rawImgCount = rawImgCount;
-          rec.plainLength = plainLen;
-          rec.textSignature = textSig;
-          rec.blocks = blocks;
-          rec.citations = citations;
-          rec.images = images;
-          rec.timestamp = rec.timestamp ?? turn.timestamp;
-          rec.modelSlug = rec.modelSlug ?? turn.modelSlug;
-          rec.lastScrollTop = currentScrollTop;
-          if (docY !== undefined) rec.approxDocY = docY;
-          keyByElement.set(turn.element, matchedKey);
-        }
-        if (!snapKeys.includes(matchedKey)) snapKeys.push(matchedKey);
-        if (phase === 'down') recordPhase2Key(matchedKey, snapKeys, i);
-        continue;
-      }
-
-      // During an active scroll sweep, don't commit an un-anchored empty stub without IDs
-      // if it hasn't hydrated yet; wait for it to hydrate or be captured once content appears.
-      if (
-        (phase === 'up' || phase === 'down') &&
-        blocks.length === 0 &&
-        images.length === 0 &&
-        !turn.messageId &&
-        !turn.testId &&
-        turn.turnIndex === undefined
-      ) {
-        continue;
-      }
-
-      const newKey = `dom_snap_${++nextSeq}`;
-      const newRec: AccumulatedTurnRecord = {
-        key: newKey,
-        element: turn.element,
-        turnIndex: turn.turnIndex,
-        testId: turn.testId,
-        messageId: turn.messageId,
-        role: turn.role,
-        authorRole: turn.authorRole,
-        modelSlug: turn.modelSlug,
-        timestamp: turn.timestamp,
-        strategy: snap.strategy,
-        isHeuristicFallback: snap.isHeuristicFallback,
-        textSignature: textSig,
-        plainLength: plainLen,
-        sourceLength: sourceLen,
-        rawImgCount,
-        blocks,
-        citations,
-        images,
-        discoveryOrder: nextSeq,
-        lastScrollTop: currentScrollTop,
-        approxDocY: docY,
-        seenInPhase2: phase === 'down',
-      };
-      keyByElement.set(turn.element, newKey);
-      recordByKey.set(newKey, newRec);
-      snapKeys.push(newKey);
-
-      // Anchor insertion relative to already-known neighbors in the same snapshot
-      let inserted = false;
-      for (let afterIdx = i - 1; afterIdx >= 0; afterIdx--) {
-        const prevKey = snapKeys[afterIdx];
-        if (!prevKey) continue;
-        const accIdx = accumulated.findIndex((r) => r.key === prevKey);
-        if (accIdx >= 0) {
-          accumulated.splice(accIdx + 1, 0, newRec);
-          inserted = true;
-          break;
-        }
-      }
-      if (!inserted) {
-        // Check if any subsequent snapshot turn already exists in accumulated
-        const remainingKeys = snap.turns
-          .slice(i + 1)
-          .map((t) => keyByElement.get(t.element))
-          .filter((k): k is string => Boolean(k));
-        let earliestNextPos = -1;
-        for (const rk of remainingKeys) {
-          const pos = accumulated.findIndex((r) => r.key === rk);
-          if (pos >= 0 && (earliestNextPos === -1 || pos < earliestNextPos)) {
-            earliestNextPos = pos;
-          }
-        }
-        if (earliestNextPos >= 0) {
-          accumulated.splice(earliestNextPos, 0, newRec);
-        } else if (phase === 'up') {
-          // Upward scroll with no overlap: place before any turns captured strictly lower down
-          const lowerIdx = accumulated.findIndex((r) => {
-            if (newRec.approxDocY !== undefined && r.approxDocY !== undefined) {
-              return r.approxDocY > newRec.approxDocY + 20;
-            }
-            return r.lastScrollTop > currentScrollTop + 20;
-          });
-          if (lowerIdx >= 0) {
-            accumulated.splice(lowerIdx, 0, newRec);
-          } else {
-            accumulated.push(newRec);
-          }
-        } else {
-          accumulated.push(newRec);
-        }
-      }
-
-      if (phase === 'down') {
-        recordPhase2Key(newKey, snapKeys, i);
-      }
     }
 
     return snap.turns.length;
@@ -2017,65 +2119,17 @@ export async function extractConversationFromDocument(
         }
       });
 
-    const waitForScrollDomSettle = async () => {
-      if (delayMs <= 0) return;
-      let lastMutationAt = 0;
-      let sawMutation = false;
-      let observer: MutationObserver | undefined;
-      try {
-        if (typeof MutationObserver !== 'undefined') {
-          observer = new MutationObserver(() => {
-            sawMutation = true;
-            lastMutationAt = Date.now();
-          });
-          observer.observe(primaryScroll, {
-            childList: true,
-            subtree: true,
-            characterData: true,
-          });
-        }
-      } catch {
-        observer = undefined;
-      }
+    let continuousObserver: MutationObserver | undefined;
+    let lastObservedMutationAt = 0;
+    let sawObservedMutation = false;
 
-      try {
-        await waitNextFrame();
-        const minWait = Math.min(delayMs, 110);
-        await new Promise((r) => setTimeout(r, minWait));
-        if (!observer) {
-          if (delayMs > minWait) {
-            await new Promise((r) => setTimeout(r, delayMs - minWait));
-          }
-          return;
-        }
-        const waitStartedAt = Date.now();
-        const maxSettleWait = Math.max(delayMs * 3, 600);
-        while (sawMutation && Date.now() - waitStartedAt < maxSettleWait) {
-          const quietElapsed = Date.now() - lastMutationAt;
-          if (quietElapsed >= 120) break;
-          await new Promise((r) => setTimeout(r, 45));
-        }
-
-        // If any mounted turn wrapper is still an empty skeleton, allow brief extra time to hydrate
-        const hasEmptyMountedTurn = () => {
-          const curTurns = extractTurnsFromDom(doc).turns;
-          return curTurns.some((t) => {
-            const txt = (t.element.textContent ?? '').trim();
-            return txt.length === 0 && t.element.querySelectorAll('img, pre, table').length === 0;
-          });
-        };
-        if (hasEmptyMountedTurn()) {
-          const hydrateDeadline = Date.now() + 260;
-          while (hasEmptyMountedTurn() && Date.now() < hydrateDeadline) {
-            await new Promise((r) => setTimeout(r, 65));
-          }
-        }
-      } finally {
-        observer?.disconnect();
-      }
-    };
-
-    const triggerScrollAndSettle = async (targetTop: number, phase: 'up' | 'down') => {
+    const triggerScrollAndSettle = async (
+      targetTop: number,
+      phase: 'up' | 'down' | 'gap',
+      settleMultiplier = 1,
+    ) => {
+      currentSweepPhase = phase;
+      sawObservedMutation = false;
       const beforeTop = primaryScroll.scrollTop;
       let didScrollTo = false;
       try {
@@ -2098,11 +2152,65 @@ export async function extractConversationFromDocument(
           // Ignore if mocked environment forbids Event
         }
       }
-      await waitForScrollDomSettle();
+
+      if (delayMs > 0) {
+        await waitNextFrame();
+        const effectiveDelay = Math.round(delayMs * settleMultiplier);
+        const minWait = Math.min(effectiveDelay, 110);
+        await new Promise((r) => setTimeout(r, minWait));
+        if (!continuousObserver) {
+          if (effectiveDelay > minWait) {
+            await new Promise((r) => setTimeout(r, effectiveDelay - minWait));
+          }
+        } else {
+          const waitStartedAt = Date.now();
+          const maxSettleWait = Math.max(effectiveDelay * 3, 600);
+          while (sawObservedMutation && Date.now() - waitStartedAt < maxSettleWait) {
+            const quietElapsed = Date.now() - lastObservedMutationAt;
+            if (quietElapsed >= 120) break;
+            await new Promise((r) => setTimeout(r, 45));
+          }
+          const hasEmptyMountedTurn = () => {
+            const curTurns = extractTurnsFromDom(doc).turns;
+            return curTurns.some((t) => {
+              const txt = (t.element.textContent ?? '').trim();
+              return txt.length === 0 && t.element.querySelectorAll('img, pre, table').length === 0;
+            });
+          };
+          if (hasEmptyMountedTurn()) {
+            const hydrateDeadline = Date.now() + 260;
+            while (hasEmptyMountedTurn() && Date.now() < hydrateDeadline) {
+              await new Promise((r) => setTimeout(r, 65));
+            }
+          }
+        }
+      }
+
       collectDomSnapshot(phase);
     };
 
     try {
+      // Continuous MutationObserver across the entire sweep harvests detached virtualized turns before GC
+      try {
+        if (typeof MutationObserver !== 'undefined') {
+          continuousObserver = new MutationObserver((mutations) => {
+            sawObservedMutation = true;
+            lastObservedMutationAt = Date.now();
+            for (const m of mutations) {
+              if (m.removedNodes.length > 0) {
+                harvestDetachedTurnNodes(m.removedNodes);
+              }
+            }
+          });
+          continuousObserver.observe(primaryScroll, {
+            childList: true,
+            subtree: true,
+            characterData: true,
+          });
+        }
+      } catch {
+        continuousObserver = undefined;
+      }
       // Prevent CSS scroll-anchoring or smooth scrolling from fighting programmatic sweep offsets
       try {
         primaryScroll.style.overflowAnchor = 'none';
@@ -2205,7 +2313,56 @@ export async function extractConversationFromDocument(
       if ((stepsUsed >= maxSteps || hasTimedOut()) && lastScannedDownTop < finalMaxTop - 2) {
         hitScrollLimit = true;
       }
+
+      // Phase 3: Gap-Detection & Targeted Backtracking when virtualized turns were skipped mid-sweep
+      if (!hitScrollLimit && !hasTimedOut() && stepsUsed < maxSteps && accumulated.length >= 2) {
+        const snapshotOrder = [...accumulated].sort((a, b) => {
+          if (a.turnIndex !== undefined && b.turnIndex !== undefined) {
+            return a.turnIndex - b.turnIndex;
+          }
+          if (a.approxDocY !== undefined && b.approxDocY !== undefined) {
+            return a.approxDocY - b.approxDocY;
+          }
+          return a.lastScrollTop - b.lastScrollTop || a.discoveryOrder - b.discoveryOrder;
+        });
+
+        const gapWindows: Array<{ startTop: number; endTop: number }> = [];
+        const halfPad = Math.floor(viewport * 0.45);
+        const firstRec = snapshotOrder[0];
+        if (firstRec?.turnIndex !== undefined && firstRec.turnIndex > 2) {
+          gapWindows.push({ startTop: 0, endTop: Math.min(finalMaxTop, firstRec.lastScrollTop + halfPad) });
+        }
+        for (let idx = 1; idx < snapshotOrder.length; idx++) {
+          const prev = snapshotOrder[idx - 1]!;
+          const next = snapshotOrder[idx]!;
+          const hasIndexGap =
+            prev.turnIndex !== undefined &&
+            next.turnIndex !== undefined &&
+            next.turnIndex - prev.turnIndex > 1;
+          const hasConsecutiveUser = prev.role === 'user' && next.role === 'user';
+          if (hasIndexGap || hasConsecutiveUser) {
+            const rawMin = Math.min(prev.lastScrollTop, next.lastScrollTop);
+            const rawMax = Math.max(prev.lastScrollTop, next.lastScrollTop);
+            gapWindows.push({
+              startTop: Math.max(0, rawMin - halfPad),
+              endTop: Math.min(finalMaxTop, rawMax + halfPad),
+            });
+          }
+        }
+
+        const fineStep = Math.max(140, Math.floor(viewport * 0.25));
+        let gapBudget = Math.min(24, maxSteps - stepsUsed);
+        for (const win of gapWindows.slice(0, 3)) {
+          if (gapBudget <= 0 || hasTimedOut()) break;
+          for (let gTop = win.startTop; gTop <= win.endTop && gapBudget > 0 && !hasTimedOut(); gTop += fineStep) {
+            stepsUsed++;
+            gapBudget--;
+            await triggerScrollAndSettle(gTop, 'gap', 1.35);
+          }
+        }
+      }
     } finally {
+      continuousObserver?.disconnect();
       // Restore inline scroll styling and original scroll position silently
       try {
         primaryScroll.style.overflowAnchor = prevOverflowAnchor;

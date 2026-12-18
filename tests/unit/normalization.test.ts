@@ -210,12 +210,17 @@ describe('Conversation Normalization & Branch Reconstruction', () => {
     };
 
     const doc = new DOMParser().parseFromString('<html><body></body></html>', 'text/html');
-    const mockFetch: typeof fetch = async (input) => {
+    const seenConvHeaders: Array<HeadersInit | undefined> = [];
+    const mockFetch: typeof fetch = async (input, init) => {
       const url = String(input);
       if (url.endsWith('/api/auth/session')) {
-        return new Response(JSON.stringify({ accessToken: 'tok-test' }), { status: 200 });
+        return new Response(
+          JSON.stringify({ accessToken: 'tok-test', account: { id: 'ws-team-42' } }),
+          { status: 200 },
+        );
       }
       if (url.includes('/backend-api/conversation/conv-live-1')) {
+        seenConvHeaders.push(init?.headers);
         return new Response(JSON.stringify(livePayload), { status: 200 });
       }
       return new Response('Not found', { status: 404 });
@@ -225,6 +230,7 @@ describe('Conversation Normalization & Branch Reconstruction', () => {
       fetcher: mockFetch,
     });
     expect(conv).not.toBeNull();
+    expect((seenConvHeaders[0] as Record<string, string>)?.['ChatGPT-Account-Id']).toBe('ws-team-42');
     expect(conv!.extraction?.route).toBe('chatgpt_api');
     expect(conv!.extraction?.completeness).toBe('complete');
     // Skips hidden system context and empty tool-call stub; keeps user + canvas + final reply

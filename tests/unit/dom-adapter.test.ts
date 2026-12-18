@@ -818,4 +818,64 @@ describe('ChatGPT DOM Adapter', () => {
       'Last reply',
     ]);
   });
+
+  it('uses Phase 3 gap backtracking to recover middle turns skipped by coarse scroll steps', async () => {
+    const doc = new DOMParser().parseFromString(
+      `<!DOCTYPE html>
+      <html>
+        <head><title>Gap Backtrack Chat</title></head>
+        <body>
+          <main style="overflow-y:auto">
+            <div id="thread"></div>
+          </main>
+        </body>
+      </html>`,
+      'text/html',
+    );
+
+    const scroller = doc.querySelector('main') as HTMLElement;
+    const thread = doc.getElementById('thread') as HTMLElement;
+
+    const renderWindow = (top: number) => {
+      if (top <= 520) {
+        thread.innerHTML = `
+          <article data-testid="conversation-turn-1"><div data-message-author-role="user" data-message-id="g1"><div class="whitespace-pre-wrap">First user question</div></div></article>
+        `;
+      } else if (top >= 620 && top <= 740) {
+        // Narrow scroll window missed by coarse 432px up/down steps, hit by fine 150px gap backtracking
+        thread.innerHTML = `
+          <article data-testid="conversation-turn-2"><div data-message-author-role="assistant" data-message-id="g2"><div class="markdown"><p>Recovered middle reply</p></div></div></article>
+        `;
+      } else if (top >= 1250) {
+        thread.innerHTML = `
+          <article data-testid="conversation-turn-3"><div data-message-author-role="user" data-message-id="g3"><div class="whitespace-pre-wrap">Follow-up question</div></div></article>
+          <article data-testid="conversation-turn-4"><div data-message-author-role="assistant" data-message-id="g4"><div class="markdown"><p>Final reply</p></div></div></article>
+        `;
+      } else {
+        thread.innerHTML = '';
+      }
+    };
+
+    let currentTop = 1800;
+    Object.defineProperty(scroller, 'clientHeight', { value: 600, configurable: true });
+    Object.defineProperty(scroller, 'scrollHeight', { value: 2400, configurable: true });
+    Object.defineProperty(scroller, 'scrollTop', {
+      get: () => currentTop,
+      set: (val: number) => {
+        currentTop = val;
+        renderWindow(currentTop);
+      },
+      configurable: true,
+    });
+    renderWindow(currentTop);
+
+    const conv = await extractConversationFromDocument(doc, 'https://chatgpt.com/c/gap-backtrack', {
+      autoScrollToLoad: true,
+      maxScrollSteps: 40,
+      scrollDelayMs: 0,
+    });
+
+    expect(conv.messages.map((m) => m.id)).toEqual(['g1', 'g2', 'g3', 'g4']);
+    expect(conv.messages[1]?.rawText?.trim()).toBe('Recovered middle reply');
+  });
 });

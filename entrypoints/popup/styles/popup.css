@@ -350,3 +350,17 @@ details summary {
   line-height: 1.3;
   word-break: break-word;
 }
+
+.tv-btn-icon {
+  padding: 5px 8px;
+  font-size: 13px;
+  line-height: 1;
+  color: #64748b;
+  flex-shrink: 0;
+}
+
+.tv-btn-icon:hover:not(:disabled) {
+  color: #b91c1c;
+  border-color: #fecaca;
+  background: #fef2f2;
+}

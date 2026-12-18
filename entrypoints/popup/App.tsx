@@ -21,12 +21,32 @@ import type {
   ExtractResponse,
   JobControlResponse,
 } from '../../src/services/messages';
-import { listConversations, saveConversation } from '../../src/storage/conversations';
-import { getJob, listJobs, loadSettings, saveSettings } from '../../src/storage/jobs';
+import { exportToMarkdown } from '../../src/exporters/markdown/markdown-exporter';
+import { deleteConversation, listConversations, saveConversation } from '../../src/storage/conversations';
+import { deleteJobData, getJob, listJobs, loadSettings, saveSettings } from '../../src/storage/jobs';
 import { getExtensionApi } from '../../src/utils/ext-api';
 
 const TERMINAL_STAGES = new Set(['completed', 'failed', 'cancelled']);
 const EXCLUDED_STORAGE_KEY = 'threadvault_excluded_msgs_v1';
+
+function formatCaptureRouteLabel(route?: string): string {
+  switch (route) {
+    case 'chatgpt_api':
+      return 'Full Session API';
+    case 'chatgpt_dom':
+      return 'DOM Scroll';
+    case 'official_json':
+      return 'Official Archive';
+    case 'threadvault_json':
+      return 'ThreadVault JSON';
+    case 'html_import':
+      return 'HTML Import';
+    case 'markdown_import':
+      return 'Markdown Import';
+    default:
+      return route ? route : 'Unknown';
+  }
+}
 
 function loadExcludedMap(): Record<string, string[]> {
   try {
@@ -112,6 +132,7 @@ export function App() {
   const [statusError, setStatusError] = useState<string | null>(null);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [confirmEmptyExport, setConfirmEmptyExport] = useState<boolean>(false);
+  const [copiedMd, setCopiedMd] = useState<boolean>(false);
   const [excludedByConvId, setExcludedByConvId] = useState<Record<string, string[]>>(() =>
     loadExcludedMap(),
   );
@@ -466,6 +487,51 @@ export function App() {
     if (updated) setActiveJob(updated);
   }
 
+  async function handleCopyMarkdown() {
+    if (!selectedConversation || selectedExportMessages.length === 0) return;
+    setStatusError(null);
+    try {
+      const effectiveSettings: ExportSettings = {
+        ...settings,
+        advanced: {
+          ...settings.advanced,
+          ...(excludedIdList.length > 0 ? { excludedMessageIds: excludedIdList } : {}),
+        },
+      };
+      const { markdown } = exportToMarkdown(selectedConversation, effectiveSettings);
+      await navigator.clipboard.writeText(markdown);
+      setCopiedMd(true);
+      window.setTimeout(() => setCopiedMd(false), 2000);
+    } catch (err) {
+      setStatusError(err instanceof Error ? err.message : 'Failed copying Markdown to clipboard.');
+    }
+  }
+
+  async function handleDeleteConversation(convId: string) {
+    setStatusError(null);
+    await deleteConversation(convId);
+    setExcludedByConvId((prev) => {
+      if (!(convId in prev)) return prev;
+      const next = { ...prev };
+      delete next[convId];
+      saveExcludedMap(next);
+      return next;
+    });
+    if (selectedConvId === convId) {
+      setSelectedConvId('');
+    }
+    await refreshState();
+  }
+
+  async function handleDeleteJob(jobId: string) {
+    setStatusError(null);
+    await deleteJobData(jobId);
+    if (activeJob?.id === jobId) {
+      setActiveJob(null);
+    }
+    setRecentJobs(await listJobs(15));
+  }
+
   const isRunning = activeJob !== null && !TERMINAL_STAGES.has(activeJob.stage) && activeJob.stage !== 'ready';
   const selectedImageCount = useMemo(() => {
     if (!selectedConversation) return 0;
@@ -543,35 +609,83 @@ export function App() {
             checked={autoScroll}
             onChange={(e) => setAutoScroll(e.target.checked)}
           />
-          Auto-scroll upward to load older visible messages on ChatGPT tab
+          Auto-scroll fallback if session API is unavailable
         </label>
 
         {conversations.length > 0 && (
           <label className="tv-field">
             <span>Loaded Conversation ({conversations.length})</span>
-            <select
-              value={selectedConversation?.id ?? ''}
-              onChange={(e) => setSelectedConvId(e.target.value)}
-            >
-              {conversations.map((c) => (
-                <option key={c.id} value={c.id}>
-                  {c.title} ({c.messages.length} msgs · {c.platform})
-                </option>
-              ))}
-            </select>
+            <div className="tv-row" style={{ gap: 6 }}>
+              <select
+                style={{ flex: 1, minWidth: 0 }}
+                value={selectedConversation?.id ?? ''}
+                onChange={(e) => setSelectedConvId(e.target.value)}
+              >
+                {conversations.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.title} ({c.messages.length} msgs · {c.platform})
+                  </option>
+                ))}
+              </select>
+              {selectedConversation && (
+                <button
+                  type="button"
+                  className="tv-btn tv-btn-icon"
+                  title="Remove loaded conversation"
+                  aria-label="Remove loaded conversation"
+                  onClick={() => handleDeleteConversation(selectedConversation.id)}
+                >
+                  ×
+                </button>
+              )}
+            </div>
           </label>
         )}
 
         {selectedConversation ? (
-          <div className="tv-meta-line">
-            <strong>{selectedConversation.title}</strong> · {selectedConversation.messages.length} messages
-            {selectedConversation.branches.length > 1
-              ? ` · ${selectedConversation.branches.length} branches`
-              : ''}
-            {selectedConversation.assets.length > 0
-              ? ` · ${selectedConversation.assets.length} assets`
-              : ''}
-          </div>
+          <>
+            <div className="tv-meta-line">
+              <strong>{selectedConversation.title}</strong> · {selectedConversation.messages.length} messages
+              {selectedConversation.extraction?.route
+                ? ` · ${formatCaptureRouteLabel(selectedConversation.extraction.route)}`
+                : ''}
+              {selectedConversation.branches.length > 1
+                ? ` · ${selectedConversation.branches.length} branches`
+                : ''}
+              {selectedConversation.assets.length > 0
+                ? ` · ${selectedConversation.assets.length} assets`
+                : ''}
+            </div>
+            {selectedConversation.branches.length > 1 && (
+              <div className="tv-pill-row">
+                <span className="tv-meta-line" style={{ fontWeight: 600 }}>Branch Scope:</span>
+                <button
+                  type="button"
+                  className={`tv-pill ${settings.advanced.branchScope === 'active' ? 'tv-pill-active' : ''}`}
+                  onClick={() =>
+                    updateSettingsState((p) => ({
+                      ...p,
+                      advanced: { ...p.advanced, branchScope: 'active' },
+                    }))
+                  }
+                >
+                  Active Branch
+                </button>
+                <button
+                  type="button"
+                  className={`tv-pill ${settings.advanced.branchScope === 'all' ? 'tv-pill-active' : ''}`}
+                  onClick={() =>
+                    updateSettingsState((p) => ({
+                      ...p,
+                      advanced: { ...p.advanced, branchScope: 'all' },
+                    }))
+                  }
+                >
+                  All Branches ({selectedConversation.branches.length})
+                </button>
+              </div>
+            )}
+          </>
         ) : (
           <div className="tv-meta-line">
             Open a ChatGPT tab and click Capture, or import an official ChatGPT export (.json / .zip), HTML, or Markdown file.
@@ -1011,6 +1125,15 @@ export function App() {
         >
           {isRunning ? `Exporting (${activeJob?.stage})...` : 'Export Conversation'}
         </button>
+        <button
+          type="button"
+          className="tv-btn"
+          title="Copy selected messages as Markdown to clipboard"
+          disabled={!selectedConversation || selectedExportMessages.length === 0}
+          onClick={handleCopyMarkdown}
+        >
+          {copiedMd ? 'Copied MD!' : 'Copy MD'}
+        </button>
         {isRunning && activeJob && (
           <button
             type="button"
@@ -1205,6 +1328,15 @@ export function App() {
                     Resume
                   </button>
                 ) : null}
+                <button
+                  type="button"
+                  className="tv-btn tv-btn-icon"
+                  title="Remove export record"
+                  aria-label="Remove export record"
+                  onClick={() => handleDeleteJob(j.id)}
+                >
+                  ×
+                </button>
               </div>
             ))}
           </div>
