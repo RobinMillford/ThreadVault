@@ -167,6 +167,7 @@ export type ExtractionRoute =
   | 'threadvault_json'
   | 'html_import'
   | 'markdown_import'
+  | 'chatgpt_api'
   | 'chatgpt_dom';
 
 export type ExtractionCompleteness = 'complete' | 'partial' | 'unverified';

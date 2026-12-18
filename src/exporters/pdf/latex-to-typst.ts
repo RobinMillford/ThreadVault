@@ -258,12 +258,121 @@ function convertTexInner(raw: string): string {
   return s.replace(/\s+/g, ' ').trim();
 }
 
+const TYPST_KNOWN_MATH_IDENTIFIERS = new Set<string>([
+  // Greek letters & standard math symbols
+  'alpha', 'beta', 'gamma', 'delta', 'epsilon', 'zeta', 'eta', 'theta', 'iota', 'kappa',
+  'lambda', 'mu', 'nu', 'xi', 'pi', 'rho', 'sigma', 'tau', 'upsilon', 'phi', 'chi', 'psi', 'omega',
+  'Gamma', 'Delta', 'Theta', 'Lambda', 'Xi', 'Pi', 'Sigma', 'Phi', 'Psi', 'Omega',
+  'plus', 'minus', 'times', 'div', 'dot', 'ast', 'star', 'lt', 'gt', 'eq', 'not',
+  'approx', 'equiv', 'tilde', 'prop', 'infinity', 'oo', 'diff', 'partial', 'nabla',
+  'sum', 'product', 'integral', 'lim', 'limsup', 'liminf', 'sup', 'inf', 'max', 'min',
+  'arg', 'sin', 'cos', 'tan', 'csc', 'sec', 'cot', 'arcsin', 'arccos', 'arctan',
+  'sinh', 'cosh', 'tanh', 'log', 'ln', 'exp', 'det', 'gcd', 'hom', 'ker', 'Pr', 'dim', 'deg', 'mod',
+  'in', 'subset', 'union', 'sect', 'emptyset', 'forall', 'exists', 'and', 'or',
+  'dots', 'chevron', 'floor', 'ceil', 'parallel', 'thin', 'med', 'quad', 'wide',
+  'alt', 'op', 'double', 'cont', 'h', 'c', 'v', 'l', 'r',
+  // Typst math functions & wrappers emitted by convertTexInner or standard math
+  'frac', 'binom', 'sqrt', 'mat', 'cases', 'upright', 'bold', 'bb', 'cal', 'hat', 'overline',
+  'underline', 'arrow', 'vec', 'cancel', 'abs', 'norm', 'lr', 'limits', 'scripts', 'dif',
+  'text', 'italic', 'serif', 'sans', 'mono', 'frak', 'display', 'inline', 'stretch', 'accent',
+  'grave', 'acute', 'breve', 'check', 'ddot', 'dddot', 'ddddot', 'ov', 'un', 'underbrace', 'overbrace',
+]);
+
+/**
+ * Quotes any unquoted multi-letter identifier outside Typst string literals that is not
+ * a built-in Typst math symbol/function (e.g. `ollama`, `total`, `rms` -> `"ollama"`),
+ * preventing `unknown variable: ...` compilation failures in Typst.
+ */
+function quoteUnknownTypstMathIdentifiers(typstMath: string): string {
+  let out = '';
+  let i = 0;
+  let inQuote = false;
+
+  while (i < typstMath.length) {
+    const ch = typstMath[i]!;
+    if (ch === '"') {
+      out += ch;
+      inQuote = !inQuote;
+      i++;
+      continue;
+    }
+    if (inQuote) {
+      if (ch === '\\' && i + 1 < typstMath.length) {
+        out += ch + typstMath[i + 1]!;
+        i += 2;
+        continue;
+      }
+      out += ch;
+      i++;
+      continue;
+    }
+
+    // Outside strings: neutralize stray bare `#` or `$`
+    if (ch === '$' || ch === '#') {
+      out += `"${ch}"`;
+      i++;
+      continue;
+    }
+
+    if (/[A-Za-z]/.test(ch)) {
+      let end = i + 1;
+      while (end < typstMath.length && /[A-Za-z]/.test(typstMath[end]!)) {
+        end++;
+      }
+      const word = typstMath.slice(i, end);
+      if (word.length >= 2 && !TYPST_KNOWN_MATH_IDENTIFIERS.has(word)) {
+        out += `"${word}"`;
+      } else {
+        out += word;
+      }
+      i = end;
+      continue;
+    }
+
+    out += ch;
+    i++;
+  }
+
+  return out;
+}
+
+function isBalancedTypstMath(expr: string): boolean {
+  let inQuote = false;
+  let parens = 0;
+  let brackets = 0;
+  for (let i = 0; i < expr.length; i++) {
+    const ch = expr[i]!;
+    if (ch === '"') {
+      inQuote = !inQuote;
+      continue;
+    }
+    if (inQuote) {
+      if (ch === '\\' && i + 1 < expr.length) i++;
+      continue;
+    }
+    if (ch === '(') parens++;
+    else if (ch === ')') {
+      parens--;
+      if (parens < 0) return false;
+    } else if (ch === '[') brackets++;
+    else if (ch === ']') {
+      brackets--;
+      if (brackets < 0) return false;
+    }
+  }
+  return !inQuote && parens === 0 && brackets === 0;
+}
+
 export function latexToTypstMath(latex: string, display: boolean): string {
   const clean = latex.trim();
   if (!clean) return '';
   try {
-    const converted = convertTexInner(clean);
+    const converted = quoteUnknownTypstMathIdentifiers(convertTexInner(clean));
     if (!converted) return '';
+    if (!isBalancedTypstMath(converted)) {
+      const escaped = clean.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+      return display ? `$ "${escaped}" $` : `$"${escaped}"$`;
+    }
     return display ? `$ ${converted} $` : `$${converted}$`;
   } catch {
     const escaped = clean.replace(/\\/g, '\\\\').replace(/"/g, '\\"');

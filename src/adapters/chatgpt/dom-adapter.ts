@@ -2168,12 +2168,6 @@ export async function extractConversationFromDocument(
       // Phase 2: Sweep overlappingly top-to-bottom across the full height, ALWAYS visiting the true bottom maxTop
       const viewport = primaryScroll.clientHeight > 100 ? primaryScroll.clientHeight : 800;
       const baseStepDown = Math.max(220, Math.floor(viewport * 0.55));
-      const remainingSteps = Math.max(1, maxSteps - stepsUsed - 2);
-      const initialMaxTop = Math.max(0, primaryScroll.scrollHeight - primaryScroll.clientHeight);
-      const stepDown =
-        maxSteps >= 16
-          ? Math.max(baseStepDown, Math.ceil(initialMaxTop / remainingSteps))
-          : baseStepDown;
 
       let pos = 0;
       let stuckZeroCount = 0;
@@ -2197,7 +2191,14 @@ export async function extractConversationFromDocument(
           stuckZeroCount = 0;
         }
         prevAccPhase2 = accumulated.length;
-        pos = targetTop + stepDown;
+
+        const stepsLeft = Math.max(1, maxSteps - stepsUsed - 1);
+        const remainingHeight = Math.max(0, updatedMaxTop - targetTop);
+        const dynamicStepDown =
+          maxSteps >= 16
+            ? Math.max(baseStepDown, Math.ceil(remainingHeight / stepsLeft))
+            : baseStepDown;
+        pos = targetTop + dynamicStepDown;
       }
 
       const finalMaxTop = Math.max(0, primaryScroll.scrollHeight - primaryScroll.clientHeight);

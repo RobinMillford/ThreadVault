@@ -107,13 +107,81 @@ function extractAssetPointerId(pointer: string): string {
   return sanitizeFilename(stripped, makeId('asset'));
 }
 
+function cleanChatGptCitationMarkers(
+  text: string,
+  contentReferences?: NonNullable<RawChatGptMessage['metadata']>['content_references'],
+): string {
+  let out = text;
+  if (Array.isArray(contentReferences)) {
+    for (const ref of contentReferences) {
+      if (!ref.matched_text) continue;
+      let replacement = ref.alt ?? '';
+      if (!replacement && Array.isArray(ref.items) && ref.items.length > 0) {
+        const first = ref.items[0]!;
+        if (first.title && first.url) {
+          replacement = `[${first.title}](${first.url})`;
+        } else if (first.title || first.url) {
+          replacement = first.title || first.url || '';
+        }
+      } else if (!replacement && ref.title && ref.url) {
+        replacement = `[${ref.title}](${ref.url})`;
+      }
+      out = out.split(ref.matched_text).join(replacement);
+    }
+  }
+  // Strip any leftover ChatGPT Private Use Area token blocks (`\uE200...\uE201`) or lone PUA glyphs
+  return out
+    .replace(/\uE200[\s\S]*?\uE201/g, '')
+    .replace(/[\uE200-\uE2FF]/g, '');
+}
+
+function tryParseCanmoreCanvasBlocks(rawText: string): ContentBlock[] | null {
+  const trimmed = rawText.trim();
+  if (!trimmed.startsWith('{') || !trimmed.endsWith('}')) return null;
+  try {
+    const parsed = JSON.parse(trimmed) as {
+      name?: unknown;
+      type?: unknown;
+      content?: unknown;
+      updates?: Array<{ replacement?: unknown }>;
+    };
+    if (typeof parsed.content === 'string' && parsed.content.trim()) {
+      const blocks: ContentBlock[] = [];
+      if (typeof parsed.name === 'string' && parsed.name.trim()) {
+        blocks.push({
+          type: 'heading',
+          level: 2,
+          inlines: [{ type: 'text', text: parsed.name.trim() }],
+        });
+      }
+      const docType = typeof parsed.type === 'string' ? parsed.type : '';
+      if (docType.startsWith('code/')) {
+        blocks.push({
+          type: 'code',
+          language: docType.slice('code/'.length) || undefined,
+          code: parsed.content,
+        });
+      } else {
+        blocks.push(...parseMarkdownToBlocks(parsed.content));
+      }
+      return blocks.length > 0 ? blocks : null;
+    }
+  } catch {
+    // Not Canvas JSON
+  }
+  return null;
+}
+
 function parsePartToBlocks(
   part: unknown,
   assetsMap: Map<string, Asset>,
   attachmentIds: string[],
+  emittedImageAssetIds: Set<string>,
+  contentReferences?: NonNullable<RawChatGptMessage['metadata']>['content_references'],
 ): ContentBlock[] {
   if (typeof part === 'string') {
-    return parseMarkdownToBlocks(part);
+    const cleaned = cleanChatGptCitationMarkers(part, contentReferences);
+    return parseMarkdownToBlocks(cleaned);
   }
   if (typeof part === 'object' && part !== null) {
     const obj = part as Record<string, unknown>;
@@ -124,7 +192,8 @@ function parsePartToBlocks(
       const assetId = extractAssetPointerId(pointer);
       const width = typeof obj.width === 'number' ? obj.width : undefined;
       const height = typeof obj.height === 'number' ? obj.height : undefined;
-      if (!assetsMap.has(assetId)) {
+      const existing = assetsMap.get(assetId);
+      if (!existing) {
         assetsMap.set(assetId, {
           id: assetId,
           filename: `${assetId}.png`,
@@ -135,8 +204,12 @@ function parsePartToBlocks(
           status: 'missing',
           errorMessage: 'Asset binary not included in JSON; import export ZIP or attach local image to embed.',
         });
+      } else {
+        existing.kind = 'image';
+        if (!existing.sourceUrl) existing.sourceUrl = pointer;
       }
       attachmentIds.push(assetId);
+      emittedImageAssetIds.add(assetId);
       return [
         {
           type: 'image',
@@ -150,7 +223,7 @@ function parsePartToBlocks(
     }
 
     if (typeof obj.text === 'string') {
-      return parseMarkdownToBlocks(obj.text);
+      return parseMarkdownToBlocks(cleanChatGptCitationMarkers(obj.text, contentReferences));
     }
 
     return [
@@ -169,32 +242,43 @@ function parseRawMessageContent(
   content: RawChatGptContent | undefined,
   assetsMap: Map<string, Asset>,
   attachmentIds: string[],
+  emittedImageAssetIds: Set<string>,
+  rawMsg?: RawChatGptMessage,
 ): ContentBlock[] {
   if (!content) return [];
   const ct = content.content_type ?? 'text';
+  const refs = rawMsg?.metadata?.content_references;
 
   if (ct === 'text' || ct === 'multimodal_text') {
     const blocks: ContentBlock[] = [];
     for (const part of content.parts ?? []) {
-      blocks.push(...parsePartToBlocks(part, assetsMap, attachmentIds));
+      blocks.push(...parsePartToBlocks(part, assetsMap, attachmentIds, emittedImageAssetIds, refs));
     }
     if (blocks.length === 0 && typeof content.text === 'string') {
-      blocks.push(...parseMarkdownToBlocks(content.text));
+      blocks.push(...parseMarkdownToBlocks(cleanChatGptCitationMarkers(content.text, refs)));
     }
     return blocks;
   }
 
   if (ct === 'code') {
+    const rawCode = typeof content.text === 'string' ? content.text : '';
+    const canvasBlocks = tryParseCanmoreCanvasBlocks(rawCode);
+    if (canvasBlocks) {
+      return canvasBlocks;
+    }
+    if (!rawCode.trim()) return [];
     return [
       {
         type: 'code',
         language: typeof content.language === 'string' ? content.language : 'python',
-        code: typeof content.text === 'string' ? content.text : '',
+        code: rawCode,
       },
     ];
   }
 
   if (ct === 'execution_output') {
+    const outText = typeof content.text === 'string' ? content.text : String(content.result ?? '');
+    if (!outText.trim()) return [];
     return [
       {
         type: 'callout',
@@ -204,7 +288,7 @@ function parseRawMessageContent(
           {
             type: 'code',
             language: 'text',
-            code: typeof content.text === 'string' ? content.text : String(content.result ?? ''),
+            code: outText,
           },
         ],
       },
@@ -215,11 +299,12 @@ function parseRawMessageContent(
     const inner: ContentBlock[] = [];
     for (const t of content.thoughts ?? []) {
       const body = [t.summary, t.content, ...(t.chunks ?? [])].filter(Boolean).join('\n\n');
-      if (body) inner.push(...parseMarkdownToBlocks(body));
+      if (body) inner.push(...parseMarkdownToBlocks(cleanChatGptCitationMarkers(body, refs)));
     }
     if (inner.length === 0 && typeof content.text === 'string') {
-      inner.push(...parseMarkdownToBlocks(content.text));
+      inner.push(...parseMarkdownToBlocks(cleanChatGptCitationMarkers(content.text, refs)));
     }
+    if (inner.length === 0) return [];
     return [
       {
         type: 'callout',
@@ -236,21 +321,28 @@ function parseRawMessageContent(
       : typeof content.text === 'string'
         ? content.text
         : JSON.stringify(content);
+    if (!text.trim()) return [];
     return [
       {
         type: 'callout',
         title: ct.replace(/_/g, ' '),
         kind: ct,
-        blocks: parseMarkdownToBlocks(text),
+        blocks: parseMarkdownToBlocks(cleanChatGptCitationMarkers(text, refs)),
       },
     ];
   }
 
+  if (ct === 'user_editable_context' || ct === 'model_editable_context') {
+    return [];
+  }
+
   if (typeof content.text === 'string') {
-    return parseMarkdownToBlocks(content.text);
+    return parseMarkdownToBlocks(cleanChatGptCitationMarkers(content.text, refs));
   }
   if (Array.isArray(content.parts) && content.parts.length > 0) {
-    return content.parts.flatMap((p) => parsePartToBlocks(p, assetsMap, attachmentIds));
+    return content.parts.flatMap((p) =>
+      parsePartToBlocks(p, assetsMap, attachmentIds, emittedImageAssetIds, refs),
+    );
   }
 
   return [
@@ -362,18 +454,21 @@ export function normalizeOfficialChatGptConversation(
     // Preserve system messages only if non-empty and not hidden boilerplate
     const hidden = rawMsg.metadata?.is_visually_hidden_from_conversation === true;
     const attachmentIds: string[] = [];
+    const emittedImageAssetIds = new Set<string>();
 
     for (const att of rawMsg.metadata?.attachments ?? []) {
       const attId = sanitizeFilename(att.id ?? makeId('att'), makeId('att'));
       const filename = sanitizeFilename(att.name ?? `${attId}.bin`, `${attId}.bin`);
+      const mime = att.mimeType ?? att.mime_type ?? 'application/octet-stream';
+      const isImageAtt = mime.startsWith('image/');
       if (!assetsMap.has(attId)) {
         assetsMap.set(attId, {
           id: attId,
           filename,
           originalFilename: att.name,
-          mimeType: att.mimeType ?? att.mime_type ?? 'application/octet-stream',
+          mimeType: mime,
           size: att.size ?? 0,
-          kind: 'attachment',
+          kind: isImageAtt ? 'image' : 'attachment',
           status: 'missing',
           errorMessage: 'Attachment binary not included in JSON; import export ZIP if available.',
         });
@@ -381,26 +476,49 @@ export function normalizeOfficialChatGptConversation(
       attachmentIds.push(attId);
     }
 
-    const blocks = parseRawMessageContent(rawMsg.content, assetsMap, attachmentIds);
+    const blocks = parseRawMessageContent(
+      rawMsg.content,
+      assetsMap,
+      attachmentIds,
+      emittedImageAssetIds,
+      rawMsg,
+    );
     for (const attId of attachmentIds) {
+      if (emittedImageAssetIds.has(attId)) continue;
       const asset = assetsMap.get(attId);
-      if (asset && asset.kind === 'attachment') {
-        blocks.push({
-          type: 'attachment',
-          assetId: asset.id,
-          filename: asset.filename,
-          mimeType: asset.mimeType,
-          size: asset.size,
-        });
+      if (asset) {
+        if (asset.kind === 'image') {
+          blocks.push({
+            type: 'image',
+            assetId: asset.id,
+            src: asset.sourceUrl ?? `file-service://${asset.id}`,
+            alt: asset.originalFilename ?? asset.filename,
+          });
+        } else if (asset.kind === 'attachment') {
+          blocks.push({
+            type: 'attachment',
+            assetId: asset.id,
+            filename: asset.filename,
+            mimeType: asset.mimeType,
+            size: asset.size,
+          });
+        }
       }
     }
 
-    // Skip empty root placeholder system messages (e.g. ChatGPT's synthetic empty system root)
+    // Skip internal/system/visually-hidden turns (unless they contain generated images) and completely empty stubs
     const plain = blocksToPlainText(blocks).trim();
-    if (hidden && !plain && attachmentIds.length === 0) {
+    const ct = rawMsg.content?.content_type ?? '';
+    if (ct === 'user_editable_context' || ct === 'model_editable_context') {
+      continue;
+    }
+    if (hidden && emittedImageAssetIds.size === 0) {
       continue;
     }
     if (rawMsg.author?.role === 'system' && !plain && attachmentIds.length === 0) {
+      continue;
+    }
+    if (blocks.length === 0 && !plain && attachmentIds.length === 0) {
       continue;
     }
 

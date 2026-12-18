@@ -1,4 +1,5 @@
 import { extractConversationFromDocument } from '../src/adapters/chatgpt/dom-adapter';
+import { extractConversationViaLiveApi } from '../src/adapters/chatgpt/live-api-adapter';
 import type { Conversation } from '../src/core/models/conversation';
 import type { ExtensionMessage, ExtractResponse } from '../src/services/messages';
 import { getExtensionApi } from '../src/utils/ext-api';
@@ -173,22 +174,38 @@ export default defineContentScript({
           pendingEager.push(task);
         };
 
-        extractConversationFromDocument(document, window.location.href, {
-          autoScrollToLoad: msg.autoScrollToLoad,
-          maxScrollSteps: 400,
-          scrollDelayMs: 120,
-          maxScrollDurationMs: 50_000,
-          onImageObserved,
-        })
-          .then(async (conversation) => {
-            if (conversation.messages.length === 0) {
-              console.warn(
-                '[ThreadVault:content] Extracted 0 messages from page DOM:',
-                conversation.extraction?.warnings ?? [],
-              );
-            } else if (conversation.assets.length > 0) {
-              await prefetchAccessiblePageImages(conversation, document, eagerCache, pendingEager);
+        (async () => {
+          // Primary modern route: fetch complete non-virtualized conversation payload via active same-origin session
+          const apiConversation = await extractConversationViaLiveApi(document, window.location.href, {
+            captureDomImgCanvas: captureRenderedImgViaCanvas,
+          }).catch(() => null);
+
+          if (apiConversation && apiConversation.messages.length > 0) {
+            if (apiConversation.assets.length > 0) {
+              await prefetchAccessiblePageImages(apiConversation, document, eagerCache, pendingEager);
             }
+            return apiConversation;
+          }
+
+          // Fallback route: DOM extraction + smooth auto-scroll when API route is unavailable (e.g. unsaved/logged-out chat)
+          const domConversation = await extractConversationFromDocument(document, window.location.href, {
+            autoScrollToLoad: msg.autoScrollToLoad,
+            maxScrollSteps: 1200,
+            scrollDelayMs: 120,
+            maxScrollDurationMs: 120_000,
+            onImageObserved,
+          });
+          if (domConversation.messages.length === 0) {
+            console.warn(
+              '[ThreadVault:content] Extracted 0 messages from page DOM:',
+              domConversation.extraction?.warnings ?? [],
+            );
+          } else if (domConversation.assets.length > 0) {
+            await prefetchAccessiblePageImages(domConversation, document, eagerCache, pendingEager);
+          }
+          return domConversation;
+        })()
+          .then((conversation) => {
             sendResponse({ ok: true, conversation });
           })
           .catch((err) => {

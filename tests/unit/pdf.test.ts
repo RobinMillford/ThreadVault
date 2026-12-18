@@ -505,4 +505,56 @@ describe('Typst PDF Engine & Chunked Assembler', () => {
     expect(allText).not.toContain('data:image/svg+xml');
     expect(allText).toContain('AgentOps Control Tower');
   });
+
+  it('compiles PDF cleanly when prose or math contains shell/multi-letter identifiers like $ollama$, $E_{total}$, or unbalanced parens', async () => {
+    const baseConv = parseOfficialChatGptExport(SAMPLE_CHATGPT_JSON)[0]!;
+    const conv = {
+      ...baseConv,
+      id: 'pdf-ollama-math-test',
+      title: 'Local LLM Setup with Ollama',
+      activeBranchId: undefined,
+      branches: [],
+      messages: [
+        {
+          id: 'm1',
+          orderIndex: 0,
+          role: 'user' as const,
+          authorRole: 'user',
+          blocks: [
+            {
+              type: 'paragraph' as const,
+              inlines: [
+                { type: 'text' as const, text: 'Run ' },
+                { type: 'math' as const, latex: 'ollama' },
+                { type: 'text' as const, text: ' and check ' },
+                { type: 'math' as const, latex: 'E_{total} = P_{in} - P_{loss}' },
+                { type: 'text' as const, text: ' and ' },
+                { type: 'math' as const, latex: 'f(x + \\$5' },
+              ],
+            },
+          ],
+          citations: [],
+          attachments: [],
+          metadata: {},
+        },
+      ],
+      assets: [],
+    };
+
+    const res = await exportToPdf({
+      jobId: 'ollama-math-test',
+      conversation: conv,
+      settings: DEFAULT_EXPORT_SETTINGS,
+      engine: sharedEngine,
+    });
+
+    expect(res.pdfBytes.byteLength).toBeGreaterThan(1000);
+    const loadingTask = pdfjsLib.getDocument({ data: new Uint8Array(res.pdfBytes), verbosity: 0 });
+    const pdf = await loadingTask.promise;
+    const page1 = await pdf.getPage(1);
+    const tc = await page1.getTextContent();
+    const text = tc.items.map((it) => ('str' in it ? it.str : '')).join(' ');
+    await loadingTask.destroy();
+    expect(text).toContain('ollama');
+  });
 });

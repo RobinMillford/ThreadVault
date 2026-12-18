@@ -177,6 +177,7 @@ export const ExtractionReportSchema = z.object({
     'threadvault_json',
     'html_import',
     'markdown_import',
+    'chatgpt_api',
     'chatgpt_dom',
   ]),
   completeness: z.enum(['complete', 'partial', 'unverified']),

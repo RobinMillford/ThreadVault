@@ -8,9 +8,19 @@ import { cleanExtractedProseText, cleanTitleOrHeadingText } from './html-parser'
 function isLikelyCurrencySpan(latex: string): boolean {
   // e.g. "456.3 billion to " or "100 million and " misparsed between two currency `$` signs
   if (/[\\^_{}=<>]/.test(latex)) return false;
-  return /^\d[\d,.\s]*(?:k|m|b|t|bn|mn|billion|million|thousand|trillion|hundred|usd|eur|gbp|cad|aud)?(?:\s+[a-z]{1,12}){1,8}\s*$/i.test(
-    latex,
-  );
+  if (/^\d[\d,.\s]*(?:k|m|b|t|bn|mn|billion|million|thousand|trillion|hundred|usd|eur|gbp|cad|aud)?(?:\s+[a-z]{1,12}){1,8}\s*$/i.test(latex)) {
+    return true;
+  }
+  // Also guard shell prompts / CLI commands / env vars accidentally spanned across two `$` signs
+  // e.g. `$ollama run ...` or `$PATH and $HOME` (multi-word CLI/prose without TeX/math operators)
+  const trimmed = latex.trim();
+  if (/^(?:ollama|docker|pip|npm|npx|git|curl|python|bash|sh|sudo|export|cd|ls|cat|mkdir)\b/i.test(trimmed)) {
+    return true;
+  }
+  if (/\s--[a-z0-9-]+/i.test(trimmed) || /(?:https?:\/\/|\/usr\/|~\/)/.test(trimmed)) {
+    return true;
+  }
+  return false;
 }
 
 interface MdastNode {

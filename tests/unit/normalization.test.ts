@@ -1,4 +1,8 @@
 import { describe, expect, it } from 'vitest';
+import {
+  extractConversationViaLiveApi,
+  parseChatGptUrlTarget,
+} from '../../src/adapters/chatgpt/live-api-adapter';
 import { parseOfficialChatGptExport } from '../../src/adapters/official-import/chatgpt-json';
 import { parseThreadVaultJson } from '../../src/adapters/official-import/threadvault-json';
 import {
@@ -102,5 +106,142 @@ describe('Conversation Normalization & Branch Reconstruction', () => {
     });
     expect(scopedConv.messages.map((m) => m.id)).toEqual(['msg-1', 'msg-2', 'msg-4a']);
     expect(scopedConv.assets.map((a) => a.id)).toEqual(['file-img-001']);
+  });
+
+  it('captures full non-virtualized threads via Live ChatGPT API with Canvas, citation cleanup, big file attachments, and graceful fallback', async () => {
+    expect(parseChatGptUrlTarget('https://chatgpt.com/c/abc-123')).toEqual({
+      kind: 'conversation',
+      id: 'abc-123',
+    });
+    expect(parseChatGptUrlTarget('https://chatgpt.com/g/g-xyz/c/def-456')).toEqual({
+      kind: 'conversation',
+      id: 'def-456',
+    });
+    expect(parseChatGptUrlTarget('https://chatgpt.com/share/share-789')).toEqual({
+      kind: 'share',
+      id: 'share-789',
+    });
+
+    const livePayload = {
+      id: 'conv-live-1',
+      title: 'Local LLM Setup',
+      current_node: 'n-reply',
+      mapping: {
+        root: { id: 'root', parent: null, children: ['n-sys'], message: null },
+        'n-sys': {
+          id: 'n-sys',
+          parent: 'root',
+          children: ['n-user'],
+          message: {
+            id: 'm-sys',
+            author: { role: 'system' },
+            content: { content_type: 'user_editable_context', text: 'Custom instructions' },
+            metadata: { is_visually_hidden_from_conversation: true },
+          },
+        },
+        'n-user': {
+          id: 'n-user',
+          parent: 'n-sys',
+          children: ['n-tool-stub'],
+          message: {
+            id: 'm-user',
+            author: { role: 'user' },
+            content: { content_type: 'text', parts: ['Check my big setup log and run $ollama run llama3$.'] },
+            metadata: {
+              attachments: [
+                { id: 'att-log-1', name: 'server-debug.log', size: 2500000, mimeType: 'text/plain' },
+              ],
+            },
+          },
+        },
+        'n-tool-stub': {
+          id: 'n-tool-stub',
+          parent: 'n-user',
+          children: ['n-canvas'],
+          message: {
+            id: 'm-stub',
+            author: { role: 'assistant' },
+            content: { content_type: 'text', parts: [''] },
+            metadata: {},
+          },
+        },
+        'n-canvas': {
+          id: 'n-canvas',
+          parent: 'n-tool-stub',
+          children: ['n-reply'],
+          message: {
+            id: 'm-canvas',
+            author: { role: 'assistant' },
+            content: {
+              content_type: 'code',
+              text: JSON.stringify({
+                name: 'Ollama Config',
+                type: 'document',
+                content: 'Use 4-bit Q4_K_M quantization.',
+              }),
+            },
+            metadata: {},
+          },
+        },
+        'n-reply': {
+          id: 'n-reply',
+          parent: 'n-canvas',
+          children: [],
+          message: {
+            id: 'm-reply',
+            author: { role: 'assistant' },
+            content: {
+              content_type: 'text',
+              parts: ['See docs \uE200cite\uE202turn0search0\uE201 for details.'],
+            },
+            metadata: {
+              content_references: [
+                {
+                  matched_text: '\uE200cite\uE202turn0search0\uE201',
+                  alt: '[Ollama Docs](https://ollama.com)',
+                  title: 'Ollama Docs',
+                  url: 'https://ollama.com',
+                },
+              ],
+            },
+          },
+        },
+      },
+    };
+
+    const doc = new DOMParser().parseFromString('<html><body></body></html>', 'text/html');
+    const mockFetch: typeof fetch = async (input) => {
+      const url = String(input);
+      if (url.endsWith('/api/auth/session')) {
+        return new Response(JSON.stringify({ accessToken: 'tok-test' }), { status: 200 });
+      }
+      if (url.includes('/backend-api/conversation/conv-live-1')) {
+        return new Response(JSON.stringify(livePayload), { status: 200 });
+      }
+      return new Response('Not found', { status: 404 });
+    };
+
+    const conv = await extractConversationViaLiveApi(doc, 'https://chatgpt.com/c/conv-live-1', {
+      fetcher: mockFetch,
+    });
+    expect(conv).not.toBeNull();
+    expect(conv!.extraction?.route).toBe('chatgpt_api');
+    expect(conv!.extraction?.completeness).toBe('complete');
+    // Skips hidden system context and empty tool-call stub; keeps user + canvas + final reply
+    expect(conv!.messages.map((m) => m.id)).toEqual(['m-user', 'm-canvas', 'm-reply']);
+    expect(conv!.messages[0]?.rawText).toContain('server-debug.log');
+    // Shell command `$ollama run llama3$` kept as plain text, not math node
+    expect(conv!.messages[0]?.blocks.some((b) => b.type === 'paragraph' && b.inlines.some((n) => n.type === 'math'))).toBe(false);
+    expect(conv!.messages[1]?.rawText).toContain('Ollama Config');
+    expect(conv!.messages[1]?.rawText).toContain('Q4_K_M');
+    expect(conv!.messages[2]?.rawText).toContain('Ollama Docs');
+    expect(conv!.messages[2]?.rawText).not.toContain('\uE200');
+
+    // Graceful null return on auth failure so caller falls back to DOM
+    const failFetch: typeof fetch = async () => new Response('Unauthorized', { status: 401 });
+    const fallback = await extractConversationViaLiveApi(doc, 'https://chatgpt.com/c/conv-live-1', {
+      fetcher: failFetch,
+    });
+    expect(fallback).toBeNull();
   });
 });
