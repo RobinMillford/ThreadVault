@@ -176,9 +176,16 @@ export default defineContentScript({
 
         (async () => {
           // Primary modern route: fetch complete non-virtualized conversation payload via active same-origin session
+          let apiFallbackReason: string | undefined;
           const apiConversation = await extractConversationViaLiveApi(document, window.location.href, {
             captureDomImgCanvas: captureRenderedImgViaCanvas,
-          }).catch(() => null);
+            onFallback: (reason) => {
+              apiFallbackReason = reason;
+            },
+          }).catch((err) => {
+            apiFallbackReason = err instanceof Error ? err.message : String(err);
+            return null;
+          });
 
           if (apiConversation && apiConversation.messages.length > 0) {
             if (apiConversation.assets.length > 0) {
@@ -195,6 +202,12 @@ export default defineContentScript({
             maxScrollDurationMs: 120_000,
             onImageObserved,
           });
+          if (apiFallbackReason && domConversation.extraction) {
+            domConversation.extraction.warnings = [
+              `Session API fallback to DOM (${apiFallbackReason}).`,
+              ...domConversation.extraction.warnings,
+            ];
+          }
           if (domConversation.messages.length === 0) {
             console.warn(
               '[ThreadVault:content] Extracted 0 messages from page DOM:',

@@ -226,6 +226,43 @@ function parsePartToBlocks(
       return parseMarkdownToBlocks(cleanChatGptCitationMarkers(obj.text, contentReferences));
     }
 
+    const richMarkdown =
+      typeof obj.markdown === 'string'
+        ? obj.markdown
+        : typeof obj.content === 'string'
+          ? obj.content
+          : typeof obj.body === 'string'
+            ? obj.body
+            : typeof obj.summary === 'string'
+              ? obj.summary
+              : undefined;
+    if (richMarkdown && richMarkdown.trim()) {
+      return parseMarkdownToBlocks(cleanChatGptCitationMarkers(richMarkdown, contentReferences));
+    }
+
+    if (typeof obj.title === 'string' && Array.isArray(obj.items)) {
+      const listLines = obj.items
+        .map((it) => {
+          if (typeof it === 'string') return `- ${it}`;
+          if (it && typeof it === 'object') {
+            const rec = it as Record<string, unknown>;
+            const label = String(rec.title ?? rec.label ?? rec.name ?? rec.text ?? '').trim();
+            const sub = String(rec.subtitle ?? rec.description ?? rec.value ?? '').trim();
+            if (label && sub) return `- **${label}**: ${sub}`;
+            if (label || sub) return `- ${label || sub}`;
+          }
+          return '';
+        })
+        .filter(Boolean)
+        .join('\n');
+      const md = [obj.title.trim() ? `### ${obj.title.trim()}` : '', listLines]
+        .filter(Boolean)
+        .join('\n\n');
+      if (md) {
+        return parseMarkdownToBlocks(cleanChatGptCitationMarkers(md, contentReferences));
+      }
+    }
+
     return [
       {
         type: 'unsupported',

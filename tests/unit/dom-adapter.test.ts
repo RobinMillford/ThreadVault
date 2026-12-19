@@ -878,4 +878,79 @@ describe('ChatGPT DOM Adapter', () => {
     expect(conv.messages.map((m) => m.id)).toEqual(['g1', 'g2', 'g3', 'g4']);
     expect(conv.messages[1]?.rawText?.trim()).toBe('Recovered middle reply');
   });
+
+  it('preserves full multi-section replies when copyable .markdown cards, tables, blockquotes, and short widget buttons sit alongside outer prose', async () => {
+    const html = `
+      <html><head><title>Visa Checklist | ChatGPT</title></head><body><main>
+        <article data-testid="conversation-turn-1">
+          <div data-message-author-role="user" data-message-id="u-1">
+            <button type="button"><span>Assistent_certificate.pdf</span><span>PDF</span></button>
+            <div class="whitespace-pre-wrap">How should I represent my research documents?</div>
+          </div>
+        </article>
+        <article data-testid="conversation-turn-2">
+          <h6 class="sr-only">ChatGPT said:</h6>
+          <div data-message-author-role="assistant" data-message-id="a-1">
+            <p>Assuming you receive no additional experience certificate, use the two existing offer letters.</p>
+            <h2>1. How to represent your research experience</h2>
+            <table>
+              <thead><tr><th>Position</th><th>Start date</th><th>End date</th></tr></thead>
+              <tbody><tr><td>Research Intern</td><td>15 May 2026</td><td>15 September 2026</td></tr></tbody>
+            </table>
+            <h2>2. Final recommended Europass CV section</h2>
+            <div class="markdown">
+              <p><strong>RESEARCH EXPERIENCE</strong></p>
+              <p><strong>ELITE Research Lab LLC</strong> Remote, Bangladesh</p>
+              <ul>
+                <li>Contributed to research on customer behaviour, AI adoption and agentic purchasing, with a manuscript submitted to the Journal of the Academy of Marketing Science.</li>
+                <li>Participated in medical imaging research involving chest X-ray classification for COVID-19, pneumonia and normal cases.</li>
+              </ul>
+            </div>
+            <h3>Why I recommend removing January from the main date range</h3>
+            <p>Your first formal appointment starts in May and removing earlier informal involvement avoids confusion.</p>
+            <h2>3. Final recommended LOM paragraph</h2>
+            <div class="markdown">
+              <p>Alongside my professional experience, I have participated in unpaid research collaboration with ELITE Research Lab LLC, USA, working remotely from Bangladesh. I received a formal appointment as a Research Intern in May 2026 and was subsequently appointed as a Research Assistant on 19 October 2026.</p>
+            </div>
+            <h2>5. Possible visa interview questions</h2>
+            <blockquote><p>After leaving Betopia in August 2026, I continued my academic research activities.</p></blockquote>
+            <h2>8. What I would submit in your situation</h2>
+            <div class="checklist-widget">
+              <button type="button">Revised Europass CV</button>
+              <button type="button">Revised Letter of Motivation</button>
+            </div>
+            <h2>9. How worried should you be?</h2>
+            <div><strong>8.36/10</strong> Undergraduate CGPA · <button type="button">IEEE</button> September 2026</div>
+            <div data-testid="turn-action-controls"><button type="button">Copy</button></div>
+          </div>
+        </article>
+      </main></body></html>
+    `;
+
+    const doc = new DOMParser().parseFromString(html, 'text/html');
+    const conv = await extractConversationFromDocument(doc, 'https://chatgpt.com/c/multi-section-1', {
+      autoScrollToLoad: false,
+    });
+
+    expect(conv.messages).toHaveLength(2);
+    // File chip spans separated cleanly without gluing `pdfPDF`
+    expect(conv.messages[0]?.rawText).toContain('Assistent_certificate.pdf (PDF)');
+    expect(conv.messages[0]?.rawText).not.toContain('pdfPDF');
+
+    const reply = conv.messages[1]!;
+    expect(reply.rawText).toContain('Assuming you receive no additional experience certificate');
+    expect(reply.rawText).toContain('1. How to represent your research experience');
+    expect(reply.rawText).toContain('15 May 2026');
+    expect(reply.rawText).toContain('RESEARCH EXPERIENCE');
+    expect(reply.rawText).toContain('Why I recommend removing January from the main date range');
+    expect(reply.rawText).toContain('Alongside my professional experience');
+    expect(reply.rawText).toContain('5. Possible visa interview questions');
+    expect(reply.rawText).toContain('After leaving Betopia in August 2026');
+    expect(reply.rawText).toContain('Revised Europass CV');
+    expect(reply.rawText).toContain('8.36/10');
+    expect(reply.rawText).toContain('IEEE');
+    expect(reply.rawText).not.toContain('ChatGPT said:');
+    expect(reply.blocks.some((b) => b.type === 'table')).toBe(true);
+    expect(reply.blocks.some((b) => b.type === 'blockquote')).toBe(true);
+  });
 });

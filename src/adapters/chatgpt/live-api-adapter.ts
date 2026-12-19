@@ -31,13 +31,30 @@ export function parseChatGptUrlTarget(urlString: string): ChatGptUrlTarget | nul
   return null;
 }
 
-function getDeviceIdCookie(doc: Document): string | undefined {
+function resolveDeviceId(doc: Document): string {
   try {
     const m = doc.cookie.match(/(?:^|;\s*)oai-device-id=([^;]+)/);
-    return m?.[1] ? decodeURIComponent(m[1]) : undefined;
+    if (m?.[1]) return decodeURIComponent(m[1]).trim();
   } catch {
-    return undefined;
+    // Ignore cookie read errors
   }
+  try {
+    const win = doc.defaultView ?? (typeof window !== 'undefined' ? window : null);
+    const lsVal =
+      win?.localStorage?.getItem('oai-device-id') ??
+      win?.localStorage?.getItem('oai_device_id');
+    if (lsVal?.trim()) return lsVal.trim();
+  } catch {
+    // Ignore storage read errors
+  }
+  try {
+    if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+      return crypto.randomUUID();
+    }
+  } catch {
+    // Ignore crypto fallback errors
+  }
+  return '00000000-0000-4000-8000-000000000000';
 }
 
 function getAccountIdCookie(doc: Document): string | undefined {
@@ -49,6 +66,26 @@ function getAccountIdCookie(doc: Document): string | undefined {
   } catch {
     return undefined;
   }
+}
+
+function extractAccountIdFromJwt(token: string): string | undefined {
+  try {
+    const parts = token.split('.');
+    if (parts.length < 2 || !parts[1]) return undefined;
+    const b64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const pad = b64.length % 4 === 0 ? '' : '='.repeat(4 - (b64.length % 4));
+    const json = JSON.parse(atob(b64 + pad)) as Record<string, unknown>;
+    const authClaim = json['https://api.openai.com/auth'];
+    if (authClaim && typeof authClaim === 'object') {
+      const id = (authClaim as Record<string, unknown>).chatgpt_account_id;
+      if (typeof id === 'string' && id.trim() && id !== 'personal' && id !== 'default') {
+        return id.trim();
+      }
+    }
+  } catch {
+    // Ignore malformed JWTs
+  }
+  return undefined;
 }
 
 async function fetchWithTimeout(
@@ -124,6 +161,7 @@ async function resolveAssetDownloadUrl(
 export interface LiveApiExtractOptions {
   fetcher?: typeof fetch;
   captureDomImgCanvas?: (img: HTMLImageElement) => string | null;
+  onFallback?: (reason: string) => void;
 }
 
 /**
@@ -147,10 +185,16 @@ export async function extractConversationViaLiveApi(
     return null;
   }
 
-  const deviceId = getDeviceIdCookie(doc);
+  const deviceId = resolveDeviceId(doc);
   const cookieAccountId = getAccountIdCookie(doc);
+  const oaiLang =
+    doc.documentElement?.lang?.trim() ||
+    (typeof navigator !== 'undefined' ? navigator.language : '') ||
+    'en-US';
   const commonHeaders: Record<string, string> = {
-    ...(deviceId ? { 'oai-device-id': deviceId } : {}),
+    Accept: '*/*',
+    'oai-device-id': deviceId,
+    'oai-language': oaiLang,
   };
 
   let accessToken: string | undefined;
@@ -165,12 +209,16 @@ export async function extractConversationViaLiveApi(
         { credentials: 'include', headers: commonHeaders },
         8000,
       );
-      if (!sessionResp.ok) return null;
+      if (!sessionResp.ok) {
+        options.onFallback?.(`Live session check returned HTTP ${sessionResp.status}`);
+        return null;
+      }
       const sessionJson = (await sessionResp.json()) as {
         accessToken?: unknown;
         account?: { id?: unknown };
       };
       if (typeof sessionJson.accessToken !== 'string' || !sessionJson.accessToken) {
+        options.onFallback?.('Live session response omitted accessToken');
         return null;
       }
       accessToken = sessionJson.accessToken;
@@ -179,6 +227,9 @@ export async function extractConversationViaLiveApi(
         if (sessionAccountId !== 'personal' && sessionAccountId !== 'default') {
           accountId = sessionAccountId;
         }
+      }
+      if (!accountId) {
+        accountId = extractAccountIdFromJwt(accessToken);
       }
 
       const convResp = await fetchWithTimeout(
@@ -194,9 +245,15 @@ export async function extractConversationViaLiveApi(
         },
         20_000,
       );
-      if (!convResp.ok) return null;
+      if (!convResp.ok) {
+        options.onFallback?.(`Backend conversation API returned HTTP ${convResp.status}`);
+        return null;
+      }
       const convJson = (await convResp.json()) as unknown;
-      if (!isOfficialChatGptConversation(convJson)) return null;
+      if (!isOfficialChatGptConversation(convJson)) {
+        options.onFallback?.('Backend conversation API returned unrecognized payload shape');
+        return null;
+      }
       rawPayload = convJson;
     } else {
       const shareResp = await fetchWithTimeout(
@@ -205,12 +262,19 @@ export async function extractConversationViaLiveApi(
         { credentials: 'include', headers: commonHeaders },
         15_000,
       );
-      if (!shareResp.ok) return null;
+      if (!shareResp.ok) {
+        options.onFallback?.(`Share API returned HTTP ${shareResp.status}`);
+        return null;
+      }
       const shareJson = (await shareResp.json()) as unknown;
-      if (!isOfficialChatGptConversation(shareJson)) return null;
+      if (!isOfficialChatGptConversation(shareJson)) {
+        options.onFallback?.('Share API returned unrecognized payload shape');
+        return null;
+      }
       rawPayload = shareJson;
     }
-  } catch {
+  } catch (err) {
+    options.onFallback?.(err instanceof Error ? err.message : 'Live session API request failed');
     return null;
   }
 

@@ -242,12 +242,67 @@ describe('Conversation Normalization & Branch Reconstruction', () => {
     expect(conv!.messages[1]?.rawText).toContain('Q4_K_M');
     expect(conv!.messages[2]?.rawText).toContain('Ollama Docs');
     expect(conv!.messages[2]?.rawText).not.toContain('\uE200');
+    expect((seenConvHeaders[0] as Record<string, string>)?.['oai-device-id']).toBeTruthy();
+    expect((seenConvHeaders[0] as Record<string, string>)?.['oai-language']).toBeTruthy();
 
-    // Graceful null return on auth failure so caller falls back to DOM
-    const failFetch: typeof fetch = async () => new Response('Unauthorized', { status: 401 });
+    // JWT fallback for ChatGPT-Account-Id + structured widget parts + onFallback notification
+    const jwtPayload = btoa(
+      JSON.stringify({ 'https://api.openai.com/auth': { chatgpt_account_id: 'jwt-acct-99' } }),
+    );
+    const jwtToken = `hdr.${jwtPayload}.sig`;
+    const jwtHeaders: Array<HeadersInit | undefined> = [];
+    const widgetPayload = {
+      title: 'Widget Payload',
+      conversation_id: 'conv-live-2',
+      current_node: 'wn2',
+      mapping: {
+        wn1: { id: 'wn1', parent: null, children: ['wn2'], message: null },
+        wn2: {
+          id: 'wn2',
+          parent: 'wn1',
+          children: [],
+          message: {
+            id: 'm-widget',
+            author: { role: 'assistant' },
+            content: {
+              content_type: 'multimodal_text',
+              parts: [
+                { title: 'Checklist', items: [{ label: 'Revised CV', value: 'Ready' }, 'LOM'] },
+              ],
+            },
+          },
+        },
+      },
+    };
+    const widgetFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url.endsWith('/api/auth/session')) {
+        return new Response(JSON.stringify({ accessToken: jwtToken }), { status: 200 });
+      }
+      if (url.includes('/backend-api/conversation/conv-live-2')) {
+        jwtHeaders.push(init?.headers);
+        return new Response(JSON.stringify(widgetPayload), { status: 200 });
+      }
+      return new Response('Not found', { status: 404 });
+    };
+    const conv2 = await extractConversationViaLiveApi(doc, 'https://chatgpt.com/c/conv-live-2', {
+      fetcher: widgetFetch,
+    });
+    expect(conv2).not.toBeNull();
+    expect((jwtHeaders[0] as Record<string, string>)?.['ChatGPT-Account-Id']).toBe('jwt-acct-99');
+    expect(conv2!.messages[0]?.rawText).toContain('Checklist');
+    expect(conv2!.messages[0]?.rawText).toContain('Revised CV');
+
+    // Graceful null return on auth failure with fallback reason callback
+    let fallbackReason = '';
+    const failFetch: typeof fetch = async () => new Response('Forbidden', { status: 403 });
     const fallback = await extractConversationViaLiveApi(doc, 'https://chatgpt.com/c/conv-live-1', {
       fetcher: failFetch,
+      onFallback: (reason) => {
+        fallbackReason = reason;
+      },
     });
     expect(fallback).toBeNull();
+    expect(fallbackReason).toContain('403');
   });
 });

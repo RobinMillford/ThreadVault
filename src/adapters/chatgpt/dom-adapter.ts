@@ -767,30 +767,58 @@ function syncAndFilterImages(
   }
 }
 
-const FILE_EXT_BADGE_RE = /\.(?:pdf|docx?|xlsx?|pptx?|csv|txt|md|json|zip|tar|gz|png|jpe?g|webp|gif|py|ts|js|html)\b/i;
+const FILE_EXT_BADGE_RE = /\.(?:pdf|docx?|xlsx?|pptx?|csv|txt|md|json|zip|tar|gz|png|jpe?g|webp|gif|ipynb|py|ts|js|html)(?:\b|(?=[A-Z]))/i;
 const KNOWN_UI_ACTION_BUTTON_RE =
-  /^(?:copy|copy code|edit|regenerate|try again|read aloud|share|good response|bad response|like|dislike|continue generating|keep generating|show more|load more|more|close|cancel|save|send|stop|scroll to bottom|\d+\s*\/\s*\d+)$/i;
+  /^(?:copy|copy code|copy table|edit|edit message|regenerate|try again|read aloud|share|good response|bad response|like|dislike|thumbs up|thumbs down|continue generating|keep generating|show more|load more|more|close|cancel|save|send|stop|scroll to bottom|sources|search|open|view|download|expand|collapse|previous|next|\d+\s*\/\s*\d+)$/i;
+
+function isInsideActionChrome(el: Element): boolean {
+  return Boolean(
+    el.closest(
+      'pre, [role="toolbar"], [role="tooltip"], [data-testid="turn-action-controls"], [data-testid*="turn-action"], [data-testid="copy-turn-action-button"], [data-testid*="action-button"], [data-testid*="feedback"], [data-testid*="branch"], nav',
+    ),
+  );
+}
 
 function isAttachmentOrContentCardButton(btn: Element): boolean {
+  if (isInsideActionChrome(btn)) return false;
   if (
     btn.matches('[data-testid*="attachment"], [data-testid*="file"], [data-testid*="canvas"], [data-testid*="artifact"]') ||
     Boolean(btn.querySelector('[data-testid*="attachment"], [data-testid*="file"], [data-testid*="canvas"], [data-testid*="artifact"]'))
   ) {
     return true;
   }
-  const text = (btn.textContent ?? '').replace(/\s+/g, ' ').trim();
+  const text = cleanExtractedProseText(btn.textContent ?? '').replace(/\s+/g, ' ').trim();
   if (!text || KNOWN_UI_ACTION_BUTTON_RE.test(text)) return false;
-  if (FILE_EXT_BADGE_RE.test(text)) return true;
-  // Preserve larger content-bearing cards (e.g. collapsed Canvas/document cards) inside buttons
-  if (text.length >= 28 && !btn.closest('[data-testid="turn-action-controls"], [data-testid*="turn-action"]')) {
-    return true;
+  // Preserve any non-action text inside content/widget/checklist buttons (not just >= 28 chars)
+  return true;
+}
+
+function separateAdjacentFileBadgeSpans(container: Element): void {
+  const doc = container.ownerDocument;
+  if (!doc) return;
+  const fullText = (container.textContent ?? '').trim();
+  if (!FILE_EXT_BADGE_RE.test(fullText)) return;
+  const leaves = Array.from(container.querySelectorAll('span, div, p')).filter(
+    (n) => n.children.length === 0 && (n.textContent ?? '').trim().length > 0,
+  );
+  for (let i = 1; i < leaves.length; i++) {
+    const prev = leaves[i - 1]!;
+    const cur = leaves[i]!;
+    const prevTxt = prev.textContent ?? '';
+    const curTxt = cur.textContent ?? '';
+    if (prevTxt && curTxt && !/\s$/.test(prevTxt) && !/^\s/.test(curTxt)) {
+      if (/^(?:pdf|code|ipynb|csv|json|doc|docx|xlsx|txt|zip|html|image)$/i.test(curTxt.trim())) {
+        cur.textContent = ` (${curTxt.trim()})`;
+      } else {
+        prev.after(doc.createTextNode(' '));
+      }
+    }
   }
-  return false;
 }
 
 function stripUiAndMapChrome(clone: Element): void {
   const richContentSelector =
-    'img[src], .markdown, [data-testid="message-text"], p, pre, table, ul, ol, h1, h2, h3, h4, figure, blockquote, [data-testid*="artifact"], [data-testid*="canvas"], .ProseMirror, [contenteditable="true"]';
+    'img[src], .markdown, [class*="markdown"], .prose, [data-testid="message-text"], p, pre, table, ul, ol, h1, h2, h3, h4, figure, blockquote, [data-testid*="artifact"], [data-testid*="canvas"], .ProseMirror, [contenteditable="true"]';
 
   // 1. Remove explicit interactive chrome, tooltips, action controls, canvas, Mapbox UI
   for (const ui of Array.from(
@@ -817,25 +845,38 @@ function stripUiAndMapChrome(clone: Element): void {
       ].join(', '),
     ),
   )) {
-    // Preserve uploaded user screenshots, file attachment chips, assistant chart/image buttons, or Canvas cards wrapped in <button>
+    // Preserve uploaded user screenshots, file attachment chips, assistant chart/image buttons, checklist items, or Canvas cards wrapped in <button>
     if (ui.tagName.toLowerCase() === 'button') {
-      if (ui.querySelector(richContentSelector) || isAttachmentOrContentCardButton(ui)) {
-        const frag = clone.ownerDocument.createDocumentFragment();
+      if (ui.querySelector('img[src], p, pre, table, ul, ol, h1, h2, h3, h4, figure, blockquote, [data-testid*="artifact"], [data-testid*="canvas"], .ProseMirror, [contenteditable="true"]') || isAttachmentOrContentCardButton(ui)) {
+        separateAdjacentFileBadgeSpans(ui);
+        const doc = clone.ownerDocument;
+        const frag = doc.createDocumentFragment();
         while (ui.firstChild) frag.appendChild(ui.firstChild);
+        if (ui.nextSibling && doc) {
+          frag.appendChild(doc.createTextNode(' '));
+        }
         ui.replaceWith(frag);
         continue;
       }
       ui.remove();
       continue;
     }
-    // Never wipe an entire turn/prose/image/canvas block inside decorative/feedback/branch selectors
+    // Never wipe an entire turn/prose/image/canvas block inside decorative/feedback/toolbar/action selectors
     if (
-      ui.matches('[data-testid*="branch"], [data-testid*="feedback"], [data-testid*="action-button"]') &&
+      ui.matches('[role="toolbar"], [role="tooltip"], [data-testid="turn-action-controls"], [data-testid*="turn-action"], [data-testid*="branch"], [data-testid*="feedback"], [data-testid*="action-button"]') &&
       ui.querySelector(richContentSelector + ', [data-message-author-role]')
     ) {
       continue;
     }
     ui.remove();
+  }
+
+  // Strip standalone screen-reader speaker labels ("You said:", "ChatGPT said:") even if not marked .sr-only
+  for (const labelEl of Array.from(clone.querySelectorAll('h1, h2, h3, h4, h5, h6'))) {
+    const txt = (labelEl.textContent ?? '').replace(/\s+/g, ' ').trim().toLowerCase();
+    if (/^(?:you said|chatgpt said|assistant said):?$/.test(txt)) {
+      labelEl.remove();
+    }
   }
 
   // 2. Remove decorative SVG icons (keep KaTeX MathML <annotation> intact)
@@ -869,7 +910,7 @@ function extractStructuredPlaceCards(clone: Element, baseUrl: string): ContentBl
   const cardEls = filterOutNestedElements(
     Array.from(
       clone.querySelectorAll(
-        '[data-testid*="place-card"], [data-testid*="places"], [data-testid="place"], [data-testid*="entity"], [data-testid*="location"], .place-card',
+        '[data-testid*="place-card"], [data-testid*="places"], [data-testid="place"], .place-card',
       ),
     ),
   );
@@ -1249,9 +1290,9 @@ function extractDomMessageBody(
   const matchedBodies = filterOutNestedElements(
     Array.from(
       clone.querySelectorAll(
-        '.markdown, [data-testid="message-text"], .whitespace-pre-wrap, [data-testid*="canvas"], [data-testid*="artifact"], .ProseMirror, [contenteditable="true"]',
+        '.markdown, [class*="markdown"], .prose, [data-testid="message-text"], .whitespace-pre-wrap, [data-testid*="canvas"], [data-testid*="artifact"], .ProseMirror, [contenteditable="true"]',
       ),
-    ),
+    ).filter((el) => !el.closest('pre')),
   ).filter(
     (el) =>
       (el.textContent?.trim().length ?? 0) > 0 ||
@@ -1265,9 +1306,19 @@ function extractDomMessageBody(
     0,
   );
   const cloneTextLen = clone.textContent?.replace(/\s+/g, ' ').trim().length ?? 0;
+  // Never drop outer prose/headings/tables/lists/cards when matchedBodies only captures nested sub-cards
+  const hasUnmatchedRichBlock =
+    matchedBodies.length > 0 &&
+    Array.from(
+      clone.querySelectorAll('h1, h2, h3, h4, h5, h6, p, table, ul, ol, pre, blockquote'),
+    ).some((el) => {
+      if (matchedBodies.some((root) => root === el || root.contains(el))) return false;
+      return (el.textContent?.trim().length ?? 0) > 0;
+    });
   const useWholeClone =
     matchedBodies.length === 0 ||
-    (matchedTextLen <= 180 && cloneTextLen >= matchedTextLen + 40);
+    hasUnmatchedRichBlock ||
+    cloneTextLen >= matchedTextLen + 8;
 
   const blocks: ContentBlock[] = [];
   const bodyRoots: Element[] = !useWholeClone ? matchedBodies : [clone];
