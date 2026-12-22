@@ -3,6 +3,91 @@ export interface ImageSignatureInfo {
   ext: string;
 }
 
+export interface ImageDimensions {
+  width: number;
+  height: number;
+}
+
+/**
+ * Reads pixel dimensions from PNG, GIF, JPEG (SOF0-SOF3), or WebP (VP8/VP8L/VP8X)
+ * binary headers without decoding pixel data or requiring DOM Image APIs.
+ */
+export function detectImageDimensions(bytes: Uint8Array): ImageDimensions | null {
+  if (bytes.length < 10) return null;
+
+  // PNG: IHDR width (bytes 16..19), height (bytes 20..23), big-endian uint32
+  if (startsWithBytes(bytes, [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]) && bytes.length >= 24) {
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const width = view.getUint32(16, false);
+    const height = view.getUint32(20, false);
+    return width > 0 && height > 0 ? { width, height } : null;
+  }
+
+  // GIF: logical screen width (6..7), height (8..9), little-endian uint16
+  const gifHeader = asciiSlice(bytes, 0, 6);
+  if (gifHeader === 'GIF87a' || gifHeader === 'GIF89a') {
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const width = view.getUint16(6, true);
+    const height = view.getUint16(8, true);
+    return width > 0 && height > 0 ? { width, height } : null;
+  }
+
+  // WebP: RIFF....WEBP
+  if (asciiSlice(bytes, 0, 4) === 'RIFF' && asciiSlice(bytes, 8, 12) === 'WEBP' && bytes.length >= 30) {
+    const chunk = asciiSlice(bytes, 12, 16);
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    if (chunk === 'VP8X') {
+      const width = 1 + (bytes[24]! | (bytes[25]! << 8) | (bytes[26]! << 16));
+      const height = 1 + (bytes[27]! | (bytes[28]! << 8) | (bytes[29]! << 16));
+      return width > 0 && height > 0 ? { width, height } : null;
+    }
+    if (chunk === 'VP8L' && bytes.length >= 25 && bytes[20] === 0x2f) {
+      const bits = view.getUint32(21, true);
+      const width = (bits & 0x3fff) + 1;
+      const height = ((bits >> 14) & 0x3fff) + 1;
+      return width > 0 && height > 0 ? { width, height } : null;
+    }
+    if (chunk === 'VP8 ' && bytes.length >= 30 && bytes[23] === 0x9d && bytes[24] === 0x01 && bytes[25] === 0x2a) {
+      const width = view.getUint16(26, true) & 0x3fff;
+      const height = view.getUint16(28, true) & 0x3fff;
+      return width > 0 && height > 0 ? { width, height } : null;
+    }
+    return null;
+  }
+
+  // JPEG: scan segments for SOF0..SOF3 (0xFFC0..0xFFC3)
+  if (startsWithBytes(bytes, [0xff, 0xd8])) {
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    let offset = 2;
+    while (offset + 4 < bytes.length) {
+      if (bytes[offset] !== 0xff) {
+        offset++;
+        continue;
+      }
+      const marker = bytes[offset + 1]!;
+      if (marker === 0xff) {
+        offset++;
+        continue;
+      }
+      if (marker === 0xd9 || marker === 0xda) break; // EOI or SOS
+      if (marker >= 0xd0 && marker <= 0xd8) {
+        offset += 2;
+        continue;
+      }
+      const segLen = view.getUint16(offset + 2, false);
+      if (segLen < 2) break;
+      if ((marker >= 0xc0 && marker <= 0xc3) && offset + 9 < bytes.length) {
+        const height = view.getUint16(offset + 5, false);
+        const width = view.getUint16(offset + 7, false);
+        return width > 0 && height > 0 ? { width, height } : null;
+      }
+      offset += 2 + segLen;
+    }
+  }
+
+  return null;
+}
+
 const TYPST_SUPPORTED_IMAGE_MIMES = new Set([
   'image/png',
   'image/jpeg',

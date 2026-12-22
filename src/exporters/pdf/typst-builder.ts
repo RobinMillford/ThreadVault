@@ -7,25 +7,34 @@ import type {
 } from '../../core/models/conversation';
 import type { ExportSettings } from '../../core/models/settings';
 import { selectMessagesForExport } from '../../core/branches/branch-builder';
-import { cleanExtractedProseText, cleanTitleOrHeadingText } from '../../core/normalization/html-parser';
+import {
+  cleanCitationLabel,
+  cleanExtractedProseText,
+  cleanTitleOrHeadingText,
+  deduplicateCitationsAgainstBody,
+} from '../../core/normalization/html-parser';
 import {
   extractConciseMessageTitleSnippet,
   inlinesToPlainText,
 } from '../../core/normalization/markdown-parser';
 import type { StoredAssetRecord } from '../../storage/database';
 import {
+  detectImageDimensions,
   detectImageFormatFromBytes,
   isTypstSupportedImageMime,
   mimeToImageExt,
   normalizeSvgForPdf,
   replaceFilenameExtension,
+  type ImageDimensions,
 } from '../../utils/image';
 import { isSafeHttpOrRelativeUrl, sanitizeFilename } from '../../utils/path';
 import { latexToTypstMath } from './latex-to-typst';
 import {
   PDF_TEMPLATE_THEMES,
   buildTypstPreamble,
+  clipAtWordBoundary,
   escapeTypstString,
+  formatReadableDate,
 } from './templates';
 
 const RTL_CHAR_RE = /[\u0590-\u05FF\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF]/;
@@ -115,7 +124,7 @@ function renderInlinesToTypst(inlines: InlineNode[], shadowAssets: Map<string, s
           return typstLiteral(`[Image: ${node.alt ?? node.src ?? 'unavailable'}]`);
         }
         case 'citation':
-          return `#super[${typstLiteral(`[${cleanExtractedProseText(node.label)}]`)}]`;
+          return `#super[${typstLiteral(`[${cleanCitationLabel(node.label)}]`)}]`;
         case 'break':
           return '#linebreak()';
       }
@@ -174,12 +183,27 @@ function buildImageCaptionArg(alt: string | undefined): string {
   return `, caption: [${typstLiteral(clipped)}]`;
 }
 
+function renderSingleFigureTypst(
+  shadowPath: string,
+  alt: string | undefined,
+  dims: ImageDimensions | undefined,
+): string {
+  const aspect = dims && dims.width > 0 ? dims.height / dims.width : 0;
+  // Tall scrolling screenshots (e.g. full-page browser captures) become unreadable
+  // at 16em; allow them up to 44em height so text stays legible.
+  const isTallScreenshot = aspect >= 1.85;
+  const widthSpec = isTallScreenshot ? '78%' : '68%';
+  const heightSpec = isTallScreenshot ? '44em' : '16em';
+  return `#figure(image("${shadowPath}", width: ${widthSpec}, height: ${heightSpec}, fit: "contain")${buildImageCaptionArg(alt)})\n`;
+}
+
 function renderBlocksToTypst(
   blocks: ContentBlock[],
   shadowAssets: Map<string, string>,
   assetsMeta: Asset[],
   accentHex: string,
   includeImages: boolean,
+  shadowDims?: Map<string, ImageDimensions>,
 ): string {
   const out: string[] = [];
 
@@ -235,6 +259,7 @@ function renderBlocksToTypst(
               assetsMeta,
               accentHex,
               includeImages,
+              shadowDims,
             ).trim();
             return `[${checkPrefix}${inner}]`;
           })
@@ -251,6 +276,7 @@ function renderBlocksToTypst(
           assetsMeta,
           accentHex,
           includeImages,
+          shadowDims,
         ).trim();
         if (inner) {
           out.push(
@@ -294,8 +320,12 @@ function renderBlocksToTypst(
           .join(',\n  ');
 
         const fontSize = colCount > 4 ? '0.84em' : '0.92em';
+        const tableMarkup = `table(\n  columns: (${colsSpec}),\n  align: (${alignSpec}),\n  stroke: 0.5pt + rgb("#cbd5e1"),\n  inset: (x: 7pt, y: 5pt),\n  fill: (_, y) => if y == 0 { rgb("#f1f5f9") } else if calc.rem(y, 2) == 0 { rgb("#f8fafc") } else { none },\n  ${block.headers.length > 0 ? `table.header(${headerCells}),` : ''}\n  ${rowCells}\n)`;
+        // Keep compact tables intact so preceding headings (e.g. "B. Registration details")
+        // are not orphaned from their table across a page break.
+        const keepTogether = block.rows.length <= 6 && colCount <= 4;
         out.push(
-          `#{\nset text(size: ${fontSize}, hyphenate: false)\nset par(leading: 0.48em, spacing: 0.4em)\ntable(\n  columns: (${colsSpec}),\n  align: (${alignSpec}),\n  stroke: 0.5pt + rgb("#cbd5e1"),\n  inset: (x: 7pt, y: 5pt),\n  fill: (_, y) => if y == 0 { rgb("#f1f5f9") } else { none },\n  ${block.headers.length > 0 ? `table.header(${headerCells}),` : ''}\n  ${rowCells}\n)}\n`,
+          `#{\nset text(size: ${fontSize}, hyphenate: false)\nset par(leading: 0.48em, spacing: 0.4em)\n${keepTogether ? `block(width: 100%, breakable: false, above: 0.35em, below: 0.45em)[#${tableMarkup}]` : tableMarkup}\n}\n`,
         );
         break;
       }
@@ -307,8 +337,8 @@ function renderBlocksToTypst(
         const firstShadow = block.assetId ? shadowAssets.get(block.assetId) : undefined;
         if (firstShadow) {
           // Group consecutive embedded images into a compact 2-up photo strip grid
-          const strip: Array<{ shadowPath: string; alt?: string }> = [
-            { shadowPath: firstShadow, alt: block.alt },
+          const strip: Array<{ shadowPath: string; alt?: string; assetId?: string }> = [
+            { shadowPath: firstShadow, alt: block.alt, assetId: block.assetId },
           ];
           let j = i + 1;
           while (j < blocks.length) {
@@ -316,7 +346,11 @@ function renderBlocksToTypst(
             const nextShadow =
               next.type === 'image' && next.assetId ? shadowAssets.get(next.assetId) : undefined;
             if (!nextShadow) break;
-            strip.push({ shadowPath: nextShadow, alt: next.type === 'image' ? next.alt : undefined });
+            strip.push({
+              shadowPath: nextShadow,
+              alt: next.type === 'image' ? next.alt : undefined,
+              assetId: next.type === 'image' ? next.assetId : undefined,
+            });
             j++;
           }
 
@@ -334,14 +368,22 @@ function renderBlocksToTypst(
               } else {
                 const single = pair[0]!;
                 out.push(
-                  `#figure(image("${single.shadowPath}", width: 68%, height: 15em, fit: "contain")${buildImageCaptionArg(single.alt)})\n`,
+                  renderSingleFigureTypst(
+                    single.shadowPath,
+                    single.alt,
+                    single.assetId ? shadowDims?.get(single.assetId) : undefined,
+                  ),
                 );
               }
             }
             i = j - 1;
           } else {
             out.push(
-              `#figure(image("${firstShadow}", width: 68%, height: 16em, fit: "contain")${buildImageCaptionArg(block.alt)})\n`,
+              renderSingleFigureTypst(
+                firstShadow,
+                block.alt,
+                block.assetId ? shadowDims?.get(block.assetId) : undefined,
+              ),
             );
           }
         } else if (block.src && isSafeHttpOrRelativeUrl(block.src)) {
@@ -383,6 +425,7 @@ function renderBlocksToTypst(
           assetsMeta,
           accentHex,
           includeImages,
+          shadowDims,
         ).trim();
         out.push(
           `#block(inset: 8pt, stroke: (left: 2.5pt + rgb("#64748b")), fill: rgb("#f8fafc"), width: 100%, radius: 3pt, breakable: true)[${titlePart}${inner}]\n`,
@@ -424,9 +467,10 @@ export function renderMessageToTypst(options: {
   displayIndex: number;
   settings: ExportSettings['pdf'];
   shadowAssets: Map<string, string>;
+  shadowDims?: Map<string, ImageDimensions>;
   assetsMeta: Asset[];
 }): string {
-  const { msg, displayIndex, settings, shadowAssets, assetsMeta } = options;
+  const { msg, displayIndex, settings, shadowAssets, shadowDims, assetsMeta } = options;
   const theme = PDF_TEMPLATE_THEMES[settings.template];
 
   const bgHex =
@@ -467,6 +511,7 @@ export function renderMessageToTypst(options: {
     assetsMeta,
     theme.accentHex,
     settings.includeImages,
+    shadowDims,
   );
   if (blocksMarkup.trim()) {
     bodyParts.push(blocksMarkup);
@@ -481,19 +526,22 @@ export function renderMessageToTypst(options: {
     bodyParts.push(`${typstLiteral('(Empty message)')}\n`);
   }
 
-  if (settings.includeCitations && msg.citations.length > 0) {
-    const citItems = msg.citations
+  const uniqueCitations = settings.includeCitations
+    ? deduplicateCitationsAgainstBody(msg.citations, msg.blocks)
+    : [];
+  if (uniqueCitations.length > 0) {
+    const citItems = uniqueCitations
       .map((c) => {
-        const rawLabel = cleanExtractedProseText(c.title || c.url || c.snippet || c.id);
-        const label = rawLabel.replace(/\s*\+\s*\d+\s*$/, '').trim() || rawLabel;
+        const label = cleanCitationLabel(c.title || c.url || c.snippet || c.id);
         if (c.url && isSafeHttpOrRelativeUrl(c.url)) {
           return `[#link("${escapeTypstString(c.url)}")[${typstLiteral(softWrapUrlDisplay(label))}]]`;
         }
         return `[${typstLiteral(label)}]`;
       })
       .join(', ');
+    const breakableCit = uniqueCitations.length > 6 ? 'true' : 'false';
     bodyParts.push(
-      `#line(length: 100%, stroke: (dash: "dashed", thickness: 0.4pt, paint: rgb("#cbd5e1")))\n#text(size: 8.5pt)[*Citations:* #list(${citItems})]\n`,
+      `#block(width: 100%, above: 0.4em, breakable: ${breakableCit})[#line(length: 100%, stroke: (dash: "dashed", thickness: 0.4pt, paint: rgb("#cbd5e1")))\n#v(2pt)\n#text(size: 8.5pt)[*Citations:* #list(${citItems})]]\n`,
     );
   }
 
@@ -501,14 +549,9 @@ export function renderMessageToTypst(options: {
 }
 
 function clampCoverTitle(raw: string, maxLen = 90): string {
-  const cleaned = cleanTitleOrHeadingText(raw).replace(/\s+/g, ' ').trim();
+  const cleaned = cleanTitleOrHeadingText(raw);
   if (!cleaned) return 'Conversation Archive';
-  if (cleaned.length <= maxLen) return cleaned;
-  const sliceLen = Math.max(16, maxLen - 1);
-  const sliced = cleaned.slice(0, sliceLen);
-  const lastSpace = sliced.lastIndexOf(' ');
-  const cut = lastSpace >= Math.floor(sliceLen * 0.5) ? sliced.slice(0, lastSpace) : sliced;
-  return `${cut.replace(/[,;\s:\-–—]+$/u, '')}…`;
+  return clipAtWordBoundary(cleaned, maxLen);
 }
 
 export function buildCoverAndTocTypst(options: {
@@ -530,6 +573,23 @@ export function buildCoverAndTocTypst(options: {
     totalPagesOverride,
   });
 
+  const metaParts: string[] = [
+    `Platform: ${typstLiteral(conversation.platform)}`,
+    `Messages: ${messageCount}`,
+    `Template: ${typstLiteral(theme.name)}`,
+  ];
+  const createdStr = formatReadableDate(conversation.createdAt);
+  const updatedStr = formatReadableDate(conversation.updatedAt);
+  const dateParts: string[] = [];
+  if (createdStr) dateParts.push(`Created: ${typstLiteral(createdStr)}`);
+  if (updatedStr && updatedStr !== createdStr) {
+    dateParts.push(`Updated: ${typstLiteral(updatedStr)}`);
+  } else if (updatedStr && !createdStr) {
+    dateParts.push(`Updated: ${typstLiteral(updatedStr)}`);
+  }
+  const metaLine = metaParts.join(' #h(8pt) · #h(8pt) ');
+  const dateLine = dateParts.length > 0 ? `#linebreak()${dateParts.join(' #h(8pt) · #h(8pt) ')}` : '';
+
   const cover = `
 #block(
   width: 100%,
@@ -543,11 +603,8 @@ export function buildCoverAndTocTypst(options: {
   #text(size: 16pt, weight: "bold")[${typstLiteral(coverTitle)}]
   #v(6pt)
   #set text(size: 9pt, fill: rgb("#475569"))
-  Platform: ${typstLiteral(conversation.platform)} #h(10pt) | #h(10pt)
-  Messages: ${messageCount} #h(10pt) | #h(10pt)
-  Template: ${typstLiteral(theme.name)}
-  ${conversation.createdAt ? `#linebreak()Created: ${typstLiteral(conversation.createdAt)}` : ''}
-  ${conversation.updatedAt ? `#h(10pt) | #h(10pt) Updated: ${typstLiteral(conversation.updatedAt)}` : ''}
+  ${metaLine}
+  ${dateLine}
 ]
 #v(10pt)
 `;
@@ -622,6 +679,7 @@ function registerShadowImageAsset(
   bin: StoredAssetRecord,
   shadowFiles: Map<string, Uint8Array>,
   shadowAssetPaths: Map<string, string>,
+  shadowDims?: Map<string, ImageDimensions>,
 ): void {
   if (bin.bytes.byteLength === 0) return;
   const sig = detectImageFormatFromBytes(bin.bytes);
@@ -633,6 +691,10 @@ function registerShadowImageAsset(
   const vPath = `/assets/${assetId}_${safeName}`;
   shadowFiles.set(vPath, finalBytes);
   shadowAssetPaths.set(assetId, vPath);
+  if (shadowDims) {
+    const dims = detectImageDimensions(finalBytes);
+    if (dims) shadowDims.set(assetId, dims);
+  }
 }
 
 export function buildSingleDocumentTypst(options: {
@@ -649,13 +711,14 @@ export function buildSingleDocumentTypst(options: {
 
   const shadowFiles = new Map<string, Uint8Array>();
   const shadowAssetPaths = new Map<string, string>();
+  const shadowDims = new Map<string, ImageDimensions>();
 
   if (settings.pdf.includeImages && assetBinaries) {
     for (const asset of conversation.assets) {
       if (asset.kind !== 'image') continue;
       const bin = assetBinaries.get(asset.id);
       if (bin) {
-        registerShadowImageAsset(asset.id, asset.filename, bin, shadowFiles, shadowAssetPaths);
+        registerShadowImageAsset(asset.id, asset.filename, bin, shadowFiles, shadowAssetPaths, shadowDims);
       }
     }
   }
@@ -673,6 +736,7 @@ export function buildSingleDocumentTypst(options: {
         displayIndex: idx + 1,
         settings: settings.pdf,
         shadowAssets: shadowAssetPaths,
+        shadowDims,
         assetsMeta: conversation.assets,
       }),
     )
@@ -710,6 +774,7 @@ export function buildChunkTypst(options: {
 
   const shadowFiles = new Map<string, Uint8Array>();
   const shadowAssetPaths = new Map<string, string>();
+  const shadowDims = new Map<string, ImageDimensions>();
   const neededAssetIds = new Set<string>();
 
   for (const msg of messagesSlice) {
@@ -722,7 +787,7 @@ export function buildChunkTypst(options: {
       const bin = assetBinaries.get(assetId);
       const meta = conversation.assets.find((a) => a.id === assetId);
       if (bin && meta && meta.kind === 'image') {
-        registerShadowImageAsset(assetId, meta.filename, bin, shadowFiles, shadowAssetPaths);
+        registerShadowImageAsset(assetId, meta.filename, bin, shadowFiles, shadowAssetPaths, shadowDims);
       }
     }
   }
@@ -749,6 +814,7 @@ export function buildChunkTypst(options: {
         displayIndex,
         settings,
         shadowAssets: shadowAssetPaths,
+        shadowDims,
         assetsMeta: conversation.assets,
       });
     })
