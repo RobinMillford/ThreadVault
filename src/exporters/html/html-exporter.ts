@@ -27,8 +27,10 @@ import type {
 import type { ExportSettings } from '../../core/models/settings';
 import { filterConversationForSelection } from '../../core/branches/branch-builder';
 import {
+  cleanCitationLabel,
   cleanExtractedProseText,
   cleanTitleOrHeadingText,
+  deduplicateCitationsAgainstBody,
 } from '../../core/normalization/html-parser';
 import { extractConciseMessageTitleSnippet } from '../../core/normalization/markdown-parser';
 import type { StoredAssetRecord } from '../../storage/database';
@@ -187,9 +189,7 @@ function renderInlinesHtml(
           return `<img src="${escapeHtml(src)}" alt="${escapeHtml(alt)}" loading="lazy" />`;
         }
         case 'citation':
-          return `<sup class="tv-citation-ref">[${escapeHtml(
-            cleanExtractedProseText(node.label).replace(/\s*\+\s*\d+\s*$/, ''),
-          )}]</sup>`;
+          return `<sup class="tv-citation-ref">[${escapeHtml(cleanCitationLabel(node.label))}]</sup>`;
         case 'break':
           return '<br />';
       }
@@ -297,7 +297,12 @@ function renderBlockHtml(
           alt || block.src || block.assetId || 'unknown',
         )}</figcaption></figure>`;
       }
-      const cap = alt ? `<figcaption>${escapeHtml(alt)}</figcaption>` : '';
+      const oversizedBin = standalone && block.assetId ? assetBinaries?.get(block.assetId) : undefined;
+      const oversizedNote =
+        oversizedBin && oversizedBin.bytes.byteLength > 10 * 1024 * 1024 && !src.startsWith('data:')
+          ? ' (exceeds 10 MB standalone embed limit; kept as external/relative reference)'
+          : '';
+      const cap = alt || oversizedNote ? `<figcaption>${escapeHtml(alt + oversizedNote)}</figcaption>` : '';
       return `<figure><img src="${escapeHtml(src)}" alt="${escapeHtml(
         alt,
       )}" loading="lazy" />${cap}</figure>`;
@@ -401,12 +406,14 @@ export function exportToHtml(
               )}</p>`
             : '';
 
+    const uniqueCitations = settings.pdf.includeCitations
+      ? deduplicateCitationsAgainstBody(msg.citations, msg.blocks)
+      : [];
     const citationsHtml =
-      settings.pdf.includeCitations && msg.citations.length > 0
-        ? `<div class="tv-citations"><strong>Citations</strong><ul>${msg.citations
+      uniqueCitations.length > 0
+        ? `<div class="tv-citations"><strong>Citations</strong><ul>${uniqueCitations
             .map((c) => {
-              const rawLabel = cleanExtractedProseText(c.title || c.url || c.snippet || c.id);
-              const label = escapeHtml(rawLabel.replace(/\s*\+\s*\d+\s*$/, '').trim() || rawLabel);
+              const label = escapeHtml(cleanCitationLabel(c.title || c.url || c.snippet || c.id));
               if (c.url && isSafeHttpOrRelativeUrl(c.url)) {
                 return `<li><a href="${escapeHtml(c.url)}" target="_blank" rel="noopener noreferrer">${label}</a></li>`;
               }
@@ -438,14 +445,21 @@ export function exportToHtml(
       </aside>`
     : '';
 
+  const roleFilters = `<div class="tv-role-filters" role="group" aria-label="Filter by role">
+        <button type="button" class="tv-role-filter is-active" data-role-filter="all">All</button>
+        <button type="button" class="tv-role-filter" data-role-filter="user">User</button>
+        <button type="button" class="tv-role-filter" data-role-filter="assistant">Assistant</button>
+      </div>`;
+
   const searchBar = settings.html.includeSearch
     ? `<div class="tv-controls">
         <input id="tv-search" type="search" placeholder="Search messages..." aria-label="Search conversation" />
+        ${roleFilters}
         <span id="tv-search-count" class="tv-search-count"></span>
         <button id="tv-collapse-all" type="button">Collapse All</button>
         <button id="tv-theme-toggle" type="button">Toggle Theme</button>
       </div>`
-    : `<div class="tv-controls"><button id="tv-collapse-all" type="button">Collapse All</button><button id="tv-theme-toggle" type="button">Toggle Theme</button></div>`;
+    : `<div class="tv-controls">${roleFilters}<button id="tv-collapse-all" type="button">Collapse All</button><button id="tv-theme-toggle" type="button">Toggle Theme</button></div>`;
 
   const html = `<!DOCTYPE html>
 <html lang="en" data-theme="${settings.html.defaultTheme}">
@@ -610,6 +624,8 @@ export function exportToHtml(
     }
     .tv-callout-title { font-weight: 700; margin-bottom: 4px; font-size: 0.85rem; }
     img { max-width: 100%; height: auto; border-radius: 6px; }
+    .tv-role-filters { display: inline-flex; gap: 4px; }
+    .tv-role-filter.is-active { background: var(--accent); color: #ffffff; border-color: var(--accent); }
     .tv-citations { margin-top: 12px; padding-top: 8px; border-top: 1px dashed var(--border); font-size: 0.85rem; }
     @media (max-width: 900px) {
       .tv-layout { flex-direction: column; }
@@ -678,24 +694,39 @@ export function exportToHtml(
       }
       var input = document.getElementById('tv-search');
       var countEl = document.getElementById('tv-search-count');
+      var activeRole = 'all';
+      function applyFilters() {
+        var q = input ? input.value.trim().toLowerCase() : '';
+        var cards = document.querySelectorAll('.tv-message');
+        var matched = 0;
+        for (var i = 0; i < cards.length; i++) {
+          var card = cards[i];
+          var role = card.getAttribute('data-tv-role') || '';
+          var roleOk = activeRole === 'all' || role === activeRole;
+          var text = (card.textContent || '').toLowerCase();
+          var textOk = !q || text.indexOf(q) !== -1;
+          if (roleOk && textOk) {
+            card.classList.remove('tv-hidden');
+            matched++;
+          } else {
+            card.classList.add('tv-hidden');
+          }
+        }
+        if (countEl) {
+          countEl.textContent = (q || activeRole !== 'all') ? (matched + ' / ' + cards.length + ' shown') : '';
+        }
+      }
       if (input) {
-        input.addEventListener('input', function() {
-          var q = input.value.trim().toLowerCase();
-          var cards = document.querySelectorAll('.tv-message');
-          var matched = 0;
-          for (var i = 0; i < cards.length; i++) {
-            var card = cards[i];
-            var text = (card.textContent || '').toLowerCase();
-            if (!q || text.indexOf(q) !== -1) {
-              card.classList.remove('tv-hidden');
-              matched++;
-            } else {
-              card.classList.add('tv-hidden');
-            }
+        input.addEventListener('input', applyFilters);
+      }
+      var roleBtns = document.querySelectorAll('.tv-role-filter');
+      for (var r = 0; r < roleBtns.length; r++) {
+        roleBtns[r].addEventListener('click', function(ev) {
+          activeRole = ev.currentTarget.getAttribute('data-role-filter') || 'all';
+          for (var j = 0; j < roleBtns.length; j++) {
+            roleBtns[j].classList.toggle('is-active', roleBtns[j] === ev.currentTarget);
           }
-          if (countEl) {
-            countEl.textContent = q ? (matched + ' / ' + cards.length + ' matches') : '';
-          }
+          applyFilters();
         });
       }
     })();

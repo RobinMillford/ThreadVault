@@ -1014,6 +1014,25 @@ function normalizeSourcePillLinksAndCollectCitations(
       a.replaceChildren(doc.createTextNode(cleanLabel));
     }
 
+    // Ensure word-boundary whitespace between a citation/link pill and adjacent inline text
+    // so e.g. `advisory page` + `Institute of Computer Science` never glues together.
+    if (doc) {
+      const prevNode = a.previousSibling;
+      if (prevNode && prevNode.nodeType === 3 && prevNode.textContent && !/\s$/.test(prevNode.textContent)) {
+        a.before(doc.createTextNode(' '));
+      }
+      const nextNode = a.nextSibling;
+      if (nextNode && nextNode.nodeType === 3 && nextNode.textContent && !/^\s|^[,.;:!?)}\]]/.test(nextNode.textContent)) {
+        a.after(doc.createTextNode(' '));
+      } else if (nextNode && nextNode.nodeType === 1) {
+        const nextEl = nextNode as Element;
+        const nextTxt = nextEl.textContent ?? '';
+        if (nextTxt.trim() && !/^\s|^[,.;:!?)}\]]/.test(nextTxt)) {
+          a.after(doc.createTextNode(' '));
+        }
+      }
+    }
+
     if (!seenUrls.has(href)) {
       seenUrls.add(href);
       citations.push({
@@ -1022,6 +1041,17 @@ function normalizeSourcePillLinksAndCollectCitations(
         title: cleanLabel,
         url: href,
       });
+    }
+  }
+
+  // Also strip standalone non-anchor `+1`/`+2` citation counter badges inside
+  // source-pill containers so prose never ends with `Federal Foreign Office+1`.
+  for (const el of Array.from(
+    clone.querySelectorAll('[data-testid*="citation"], [data-testid*="source"], .citation, [class*="citation"], [class*="source-pill"]'),
+  )) {
+    const raw = (el.textContent ?? '').trim();
+    if (/^\+\s*\d+$/.test(raw)) {
+      el.remove();
     }
   }
 }

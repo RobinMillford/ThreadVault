@@ -416,10 +416,14 @@ export function extractConciseMessageTitleSnippet(msg: Pick<Message, 'blocks' | 
       candidate = firstCode.language ? `Code (${firstCode.language})` : 'Code snippet';
     } else if (msg.blocks.some((b) => b.type === 'table')) {
       candidate = 'Table';
-    } else if (msg.blocks.some((b) => b.type === 'image')) {
-      candidate = 'Image attachment';
-    } else if (msg.rawText) {
-      candidate = cleanTitleOrHeadingText(msg.rawText);
+    } else {
+      const firstImg = msg.blocks.find((b) => b.type === 'image');
+      if (firstImg?.type === 'image') {
+        const altClean = cleanTitleOrHeadingText(firstImg.alt ?? '');
+        candidate = altClean ? `Image: ${altClean}` : 'Image attachment';
+      } else if (msg.rawText) {
+        candidate = cleanTitleOrHeadingText(msg.rawText);
+      }
     }
   }
 

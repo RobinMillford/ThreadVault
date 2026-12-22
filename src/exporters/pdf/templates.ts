@@ -108,6 +108,28 @@ export function escapeTypstString(value: string): string {
     .replace(/\r/g, '\n');
 }
 
+export function clipAtWordBoundary(text: string, maxLen: number): string {
+  const clean = text.replace(/\s+/g, ' ').trim();
+  if (clean.length <= maxLen) return clean;
+  const sliced = clean.slice(0, Math.max(12, maxLen - 1));
+  const lastSpace = sliced.lastIndexOf(' ');
+  const cut = lastSpace >= Math.floor(maxLen * 0.5) ? sliced.slice(0, lastSpace) : sliced;
+  return `${cut.replace(/[,;\s:\-–—.]+$/u, '')}…`;
+}
+
+export function formatReadableDate(raw?: string): string {
+  if (!raw) return '';
+  const trimmed = raw.trim();
+  const d = new Date(trimmed);
+  if (Number.isNaN(d.getTime())) return trimmed;
+  return d.toLocaleDateString('en-US', {
+    year: 'numeric',
+    month: 'short',
+    day: 'numeric',
+    timeZone: 'UTC',
+  });
+}
+
 export function buildTypstPreamble(options: {
   title: string;
   platform: string;
@@ -136,6 +158,7 @@ export function buildTypstPreamble(options: {
       : '';
 
   const cleanDocTitle = cleanTitleOrHeadingText(options.title) || 'ChatGPT Conversation';
+  const headerDocTitle = clipAtWordBoundary(cleanDocTitle, 68);
 
   return `#set document(title: "${escapeTypstString(cleanDocTitle)}", author: "ThreadVault")
 #set page(
@@ -148,7 +171,7 @@ export function buildTypstPreamble(options: {
       #grid(
         columns: (1fr, auto),
         align: (left, right),
-        [#("${escapeTypstString(cleanDocTitle.slice(0, 72))}")],
+        [#("${escapeTypstString(headerDocTitle)}")],
         [ThreadVault · ${escapeTypstString(options.platform)}]
       )
       #line(length: 100%, stroke: 0.4pt + rgb("#e2e8f0"))
@@ -182,6 +205,7 @@ ${startPageLine}
 #show heading: set text(font: (${theme.headingFont}), fill: rgb("#0f172a"))
 #show heading: set block(sticky: true, above: 0.9em, below: 0.5em)
 #show link: set text(fill: rgb("${theme.accentHex}"))
+#show table: set block(above: 0.55em, below: 0.65em)
 #show figure: set block(breakable: false, above: 0.6em, below: 0.7em)
 #show figure.caption: set text(size: 8pt, fill: rgb("#475569"))
 

@@ -7,19 +7,18 @@ import type {
 import type { ExportSettings } from '../../core/models/settings';
 import { filterConversationForSelection } from '../../core/branches/branch-builder';
 import {
+  cleanCitationLabel,
   cleanExtractedProseText,
   cleanTitleOrHeadingText,
+  deduplicateCitationsAgainstBody,
 } from '../../core/normalization/html-parser';
+import { extractConciseMessageTitleSnippet } from '../../core/normalization/markdown-parser';
 import type { StoredAssetRecord } from '../../storage/database';
 import { isSafeHttpOrRelativeUrl } from '../../utils/path';
 import { resolveBundleAssetPaths } from '../zip/asset-paths';
 
 function escapeYamlString(val: string): string {
   return `"${val.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\r?\n/g, ' ')}"`;
-}
-
-function cleanCitationLabel(raw: string): string {
-  return cleanExtractedProseText(raw).replace(/\s*\+\s*\d+\s*$/, '').trim() || raw;
 }
 
 function resolveMarkdownAssetTarget(
@@ -258,12 +257,23 @@ export function exportToMarkdown(
 
   parts.push(`# ${cleanTitle}`);
 
+  // Add a compact linked Table of Contents for longer conversations (>= 8 messages)
+  if (messages.length >= 8) {
+    const tocLines = ['## Table of Contents'];
+    for (let i = 0; i < messages.length; i++) {
+      const msg = messages[i]!;
+      const numPrefix = settings.pdf.includeMessageNumbers ? `[${i + 1}] ` : '';
+      const snippet = extractConciseMessageTitleSnippet(msg, 60);
+      const label = snippet ? `${numPrefix}${roleLabel(msg)}: ${snippet}` : `${numPrefix}${roleLabel(msg)}`;
+      tocLines.push(`- ${label}`);
+    }
+    parts.push(tocLines.join('\n'));
+  }
+
   for (let i = 0; i < messages.length; i++) {
     const msg = messages[i]!;
     const numPrefix = settings.pdf.includeMessageNumbers ? `[${i + 1}] ` : '';
-    const tsSuffix =
-      settings.markdown.includeTimestamps && msg.timestamp ? ` (${msg.timestamp})` : '';
-    const msgLines: string[] = [`## ${numPrefix}${roleLabel(msg)}${tsSuffix}`];
+    const msgLines: string[] = [`## ${numPrefix}${roleLabel(msg)}`];
 
     if (settings.markdown.includeTimestamps && msg.timestamp) {
       msgLines.push(`*Timestamp: ${msg.timestamp}*`);
@@ -286,9 +296,12 @@ export function exportToMarkdown(
       msgLines.push(`[Attachment: ${names}]`);
     }
 
-    if (settings.markdown.includeCitations && msg.citations.length > 0) {
+    const uniqueCitations = settings.markdown.includeCitations
+      ? deduplicateCitationsAgainstBody(msg.citations, msg.blocks)
+      : [];
+    if (uniqueCitations.length > 0) {
       const citLines = ['**Citations:**'];
-      for (const c of msg.citations) {
+      for (const c of uniqueCitations) {
         const label = cleanCitationLabel(c.title || c.url || c.snippet || c.id);
         citLines.push(
           c.url && isSafeHttpOrRelativeUrl(c.url) ? `- [${label}](${c.url})` : `- ${label}`,

@@ -10,16 +10,116 @@ function getPurifier() {
   return null;
 }
 
+const GLUED_FILE_BADGE_RE =
+  /(\.(pdf|docx?|xlsx?|pptx?|csv|txt|md|json|zip|tar|gz|png|jpe?g|webp|gif|ipynb|html))(PDF|DOCX?|XLSX?|PPTX?|CSV|TXT|MD|JSON|ZIP|TAR|GZ|PNG|JPE?G|WEBP|GIF|IPYNB|HTML)(?=$|[^a-z])/g;
+
+/**
+ * Strips duplicated uppercase file-type pill suffixes glued to filenames by
+ * ChatGPT's DOM (e.g. `report.pdfPDF` -> `report.pdf`, and adjacent
+ * `a.pdfPDFb.pdfPDF` -> `a.pdf, b.pdf`).
+ */
+export function cleanGluedFileBadges(text: string): string {
+  if (!text) return '';
+  return text
+    .replace(GLUED_FILE_BADGE_RE, (match, dotExt: string, _ext: string, badge: string, offset: number, full: string) => {
+      if (dotExt.slice(1).toLowerCase() !== badge.toLowerCase()) {
+        return match;
+      }
+      const nextChar = full[offset + match.length] ?? '';
+      return nextChar && /[A-Za-z0-9]/.test(nextChar) ? `${dotExt}, ` : dotExt;
+    });
+}
+
+/**
+ * Shared citation pill label normalizer used across PDF, HTML, and Markdown
+ * exporters so trailing `+1`/`+2` source counters never leak into output.
+ */
+export function cleanCitationLabel(raw: string): string {
+  if (!raw) return '';
+  const cleaned = cleanExtractedProseText(raw)
+    .replace(/\s*\+\s*\d+\s*$/, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return cleaned || raw.trim();
+}
+
+/**
+ * Collects all normalized http(s)/relative URLs already linked inside a
+ * message's content blocks so exporters can avoid duplicating identical URLs
+ * inside the trailing Citations list.
+ */
+export function collectBodyLinkUrls(blocks: ContentBlock[]): Set<string> {
+  const urls = new Set<string>();
+  const addUrl = (href?: string) => {
+    if (!href) return;
+    const norm = href.trim().replace(/\/+$/, '').toLowerCase();
+    if (norm) urls.add(norm);
+  };
+  const walkInlines = (inlines: InlineNode[]) => {
+    for (const node of inlines) {
+      if (node.type === 'link') addUrl(node.href);
+    }
+  };
+  const walkBlocks = (list: ContentBlock[]) => {
+    for (const b of list) {
+      switch (b.type) {
+        case 'paragraph':
+        case 'heading':
+          walkInlines(b.inlines);
+          break;
+        case 'list':
+          for (const item of b.items) walkBlocks(item.blocks);
+          break;
+        case 'blockquote':
+        case 'callout':
+          walkBlocks(b.blocks);
+          break;
+        case 'table':
+          for (const h of b.headers) walkInlines(h);
+          for (const row of b.rows) {
+            for (const cell of row) walkInlines(cell);
+          }
+          break;
+        default:
+          break;
+      }
+    }
+  };
+  walkBlocks(blocks);
+  return urls;
+}
+
+/**
+ * Filters a message's citations to exclude URLs already rendered inline in the
+ * message body (normalized, case-insensitive, trailing-slash-insensitive).
+ */
+export function deduplicateCitationsAgainstBody<T extends { url?: string }>(
+  citations: T[],
+  blocks: ContentBlock[],
+): T[] {
+  if (citations.length === 0) return citations;
+  const bodyUrls = collectBodyLinkUrls(blocks);
+  if (bodyUrls.size === 0) return citations;
+  return citations.filter((c) => {
+    if (!c.url) return true;
+    const norm = c.url.trim().replace(/\/+$/, '').toLowerCase();
+    return !bodyUrls.has(norm);
+  });
+}
+
 /**
  * Normalizes extracted prose text from DOM nodes:
  * - removes stray checkbox/action UI glyphs (`☐`, `☑`, `☒`)
  * - unescapes currency `\$` before numbers/currency amounts so Typst does not print `\$456.3`
+ * - separates/strips glued uppercase file-type pill badges (`file.pdfPDF` -> `file.pdf`)
  */
 export function cleanExtractedProseText(text: string): string {
   if (!text) return '';
-  return text
-    .replace(/[\u2610\u2611\u2612]/g, '')
-    .replace(/\\+\$(?=\s*(?:[\d(]|USD|EUR|GBP|AUD|CAD|SGD|NZD|HKD|BDT|INR|JPY|CNY\b))/g, '$');
+  return cleanGluedFileBadges(
+    text
+      .replace(/[\u2610\u2611\u2612]/g, '')
+      .replace(/\\+\$(?=\s*(?:[\d(]|USD|EUR|GBP|AUD|CAD|SGD|NZD|HKD|BDT|INR|JPY|CNY\b))/g, '$'),
+  );
 }
 
 /**
